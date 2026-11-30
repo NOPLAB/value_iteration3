@@ -653,6 +653,10 @@ impl PlannerCore {
         if !s.converged && !s.stopped {
             return Err(PlanError::NotConverged);
         }
+        // Unlike reachable (evaluated states), reachable_cols includes goal seeds.
+        if s.reachable_cols == 0 {
+            return Err(PlanError::NoGoalStates);
+        }
         Ok(Field::Compact(Box::new(CompactField {
             sink,
             actions: self.build.actions.clone(),

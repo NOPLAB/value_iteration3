@@ -256,6 +256,33 @@ fn action_cost_overflow_wraps() {
 }
 
 #[test]
+fn bellman_update_rejects_actions_with_unreached_successors() {
+    let mut mixed = single_action(1, 0, 0, 1);
+    let half = i32::try_from(PROB_BASE / 2).unwrap();
+    mixed.state_transitions[0] =
+        vec![StateTransition::new(1, 0, 0, half), StateTransition::new(-1, 0, 0, half)];
+    for (actions, left, expected) in [
+        (vec![single_action(1, 0, 0, 1)], MAX_COST, (MAX_COST, None)),
+        (vec![mixed.clone()], 4 * PROB_BASE, (MAX_COST, None)),
+        (vec![mixed, single_action(-1, 0, 0, 1)], 4 * PROB_BASE, (5 * PROB_BASE, Some(1))),
+    ] {
+        let mut vi = ValueIterator::new(actions, 1);
+        vi.cell_num_x = 3;
+        vi.cell_num_y = 1;
+        vi.cell_num_t = 1;
+        vi.states = vec![
+            mk_state(0, 0, 0, true, left, PROB_BASE),
+            mk_state(1, 0, 0, true, MAX_COST, PROB_BASE),
+            mk_state(2, 0, 0, true, MAX_COST, PROB_BASE),
+        ];
+
+        assert_eq!(vi.bellman_update(1), Some(expected));
+        vi.value_iteration_at(1);
+        assert_eq!((vi.states[1].total_cost, vi.states[1].optimal_action), expected);
+    }
+}
+
+#[test]
 fn value_iteration_picks_min_and_records_action() {
     // 3x1 マップ θ=0。中央 (idx=1) から action0:dix=+1(隣 total=9), action1:dix=-1(隣 total=4)。
     let nt = 1usize;

@@ -183,6 +183,8 @@ pub enum PlanError {
     Cancelled,
     /// `max_solve_iter` 内に収束しなかった。
     NotConverged,
+    /// ゴール圏内に地図と姿勢グリッドを満たすゴール状態がない。
+    NoGoalStates,
     /// 価値関数は収束したがロールアウトが失敗した (`plan_*` のみ)。
     Rollout(RolloutStatus),
     /// compact 経路の出力先 (mmap ファイル) を用意できなかった。
@@ -198,6 +200,7 @@ impl std::fmt::Display for PlanError {
         match self {
             PlanError::Cancelled => write!(f, "cancelled (preempted)"),
             PlanError::NotConverged => write!(f, "value iteration did not converge"),
+            PlanError::NoGoalStates => write!(f, "no valid goal states on the planner grid"),
             PlanError::Rollout(s) => write!(f, "policy rollout failed: {s:?}"),
             PlanError::Sink(e) => write!(f, "compact output sink unavailable: {e}"),
             PlanError::Patch(e) => write!(f, "follow patch cannot be built: {e}"),

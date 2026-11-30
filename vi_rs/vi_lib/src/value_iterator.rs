@@ -265,9 +265,9 @@ impl ValueIterator {
         )
     }
 
-    /// Compute a Bellman update without modifying the field (for parallel Jacobi passes).
+    /// Compute a Bellman update for a live policy without accepting unreached successors.
     pub fn bellman_update(&self, idx: usize) -> Option<(u64, Option<usize>)> {
-        min_action_cost(
+        min_action_cost::<true>(
             &self.states,
             &self.actions,
             idx,
@@ -277,16 +277,10 @@ impl ValueIterator {
         )
     }
 
-    /// 本家 `valueIteration` (states[idx] を更新)。
+    /// Apply the same live-policy update in place for a serial sweep.
     pub fn value_iteration_at(&mut self, idx: usize) -> u64 {
-        value_iteration_raw(
-            &mut self.states,
-            &self.actions,
-            idx,
-            self.cell_num_x,
-            self.cell_num_y,
-            self.cell_num_t,
-        )
+        let update = self.bellman_update(idx);
+        apply_bellman_update(&mut self.states[idx], update)
     }
 
     /// 本家 `setGoal`。goal_t を [0,360) に正規化し、final_state を再計算。
@@ -560,6 +554,17 @@ pub(crate) fn action_cost_raw(
     cell_num_y: i32,
     cell_num_t: i32,
 ) -> u64 {
+    action_cost::<false>(states, a, s, cell_num_x, cell_num_y, cell_num_t)
+}
+
+fn action_cost<const REJECT_UNREACHED: bool>(
+    states: &[State],
+    a: &Action,
+    s: &State,
+    cell_num_x: i32,
+    cell_num_y: i32,
+    cell_num_t: i32,
+) -> u64 {
     let mut cost: u64 = 0;
     for tran in &a.state_transitions[s.it as usize] {
         let ix = s.ix + tran.dix;
@@ -572,7 +577,9 @@ pub(crate) fn action_cost_raw(
         }
         let it = (tran.dit + cell_num_t) % cell_num_t;
         let after = &states[to_index_raw(ix, iy, it, cell_num_x, cell_num_t) as usize];
-        if !after.free {
+        // MAX_COST is a sentinel, not a weightable successor value. The
+        // reference model intentionally keeps its original wrapping behavior.
+        if !after.free || (REJECT_UNREACHED && after.total_cost >= MAX_COST) {
             return MAX_COST;
         }
         cost = cost.wrapping_add(
@@ -592,7 +599,7 @@ pub(crate) fn action_cost_raw(
 /// 本家 `valueIteration`。free でない/final_state なら 0 を返し更新しない。
 /// `final_state`/非 `free` セルは `None`。それ以外は **書き込まずに** min over アクションの
 /// `(min_cost, optimal_action)` を返す。u64 高速ソルバの近似版（Tau の非書込閾値判定等）で使う。
-pub(crate) fn min_action_cost(
+pub(crate) fn min_action_cost<const REJECT_UNREACHED: bool>(
     states: &[State],
     actions: &[Action],
     idx: usize,
@@ -607,7 +614,7 @@ pub(crate) fn min_action_cost(
     let mut min_action: Option<usize> = None;
     let s = &states[idx];
     for (ai, a) in actions.iter().enumerate() {
-        let c = action_cost_raw(states, a, s, cell_num_x, cell_num_y, cell_num_t);
+        let c = action_cost::<REJECT_UNREACHED>(states, a, s, cell_num_x, cell_num_y, cell_num_t);
         if c < min_cost {
             min_cost = c;
             min_action = Some(ai);
@@ -624,16 +631,18 @@ pub(crate) fn value_iteration_raw(
     cell_num_y: i32,
     cell_num_t: i32,
 ) -> u64 {
-    let Some((min_cost, min_action)) =
-        min_action_cost(states, actions, idx, cell_num_x, cell_num_y, cell_num_t)
-    else {
+    let update = min_action_cost::<false>(states, actions, idx, cell_num_x, cell_num_y, cell_num_t);
+    apply_bellman_update(&mut states[idx], update)
+}
+
+fn apply_bellman_update(state: &mut State, update: Option<(u64, Option<usize>)>) -> u64 {
+    let Some((cost, action)) = update else {
         return 0;
     };
-    let old = states[idx].total_cost;
-    let delta = (min_cost as i64) - (old as i64);
-    states[idx].total_cost = min_cost;
-    states[idx].optimal_action = min_action;
-    delta.unsigned_abs()
+    let delta = cost.abs_diff(state.total_cost);
+    state.total_cost = cost;
+    state.optimal_action = action;
+    delta
 }
 
 /// 本家 `valueFunctionWriter` / `policyWriter` 相当のプレーンデータ。
