@@ -458,9 +458,7 @@ pub fn build_core(
             // 追従の 40ms/tick を削らないよう既定 1 に絞る (compact のみ有効。
             // 密は VI_THREADS がプロセスで 1 つなので分けられない)。
             vi_threads: params.waypoint_prefetch_threads.max(1) as usize,
-            // 先読みは最後まで解く。早期走り出しの起点は「いまの機体の姿勢」だが、
-            // 次の点に着く頃には機体はそこにいない (途中で返した場は使えない)。
-            // ワーカーは起点を渡さないので実際には二重の歯止め。
+            // 早期走り出しの起点は、ゴールの切り替え時に追従側が渡す。
             early_start: false,
             ..cfg.clone()
         };

@@ -34,9 +34,9 @@ impl PlannerCore {
     /// キャッシュヒット時は呼ばれない。
     ///
     /// 先読み ([`Prefetcher`]) が付いていれば、solve の前にそちらを見る。用意が
-    /// できていれば受け取って solve を飛ばし (`stats.adopted`)、まだ解いている
-    /// 最中なら終わるまで待つ。どちらにせよ最後に**並びの次の点**を注文するので、
-    /// 巡回中は「いまのゴールへ走っている間に次のゴールが解けている」状態になる。
+    /// できていれば受け取って solve を飛ばす (`stats.adopted`)。compact の先読みが
+    /// 進行中なら、早期走り出し用の起点を渡し、使える場が返るまで待つ。最後に
+    /// **並びの次の点**を注文する。
     ///
     /// # 早期走り出し (`early_start`)
     ///
@@ -70,6 +70,17 @@ impl PlannerCore {
         &mut self,
         goal: PoseView,
         from: Option<PoseView>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&dyn PolicyView),
+    ) -> Result<SolveStats, PlanError> {
+        let from = self.cfg.early_start.then_some(from).flatten();
+        self.prepare_goal_from(goal, &|| from, cancel, on_chunk)
+    }
+
+    pub(super) fn prepare_goal_from(
+        &mut self,
+        goal: PoseView,
+        from: &dyn Fn() -> Option<PoseView>,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<SolveStats, PlanError> {
@@ -117,26 +128,25 @@ impl PlannerCore {
             self.patch = Some(p);
         }
 
-        let adopted = match self.prefetch.as_ref() {
-            Some(pf) => pf.adopt(goal, goal_t_deg, cancel),
-            None => None,
-        };
-        // 早期走り出しの起点。`early_start` でも起点が無ければ収束まで解いてから
-        // 返す (先読みのワーカーがここを通る道でもある — あちらは `prepare_goal`
-        // 経由で `from: None`。次の点を解いている間に機体は動くので、いまの姿勢を
-        // 起点にした「繋がった」判定は着いた頃には意味がない)。
-        let from = self.cfg.early_start.then_some(from).flatten();
+        let adopted = self.prefetch.as_ref().and_then(|pf| {
+            let anchor = self.repair.is_some().then(from).flatten();
+            pf.adopt(goal, anchor, cancel)
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PlanError::Cancelled);
+        }
 
         let cached = match adopted {
             Some(c) => {
                 stats.adopted = true;
+                stats.partial = c.partial;
                 c
             }
             None => {
                 let field = if self.cfg.use_compact() {
                     self.solve_compact(&goal, goal_t_deg, from, &mut stats, cancel, on_chunk)?
                 } else {
-                    self.solve_dense(&goal, goal_t_deg, from, &mut stats, cancel, on_chunk)?
+                    self.solve_dense(&goal, goal_t_deg, from(), &mut stats, cancel, on_chunk)?
                 };
                 CachedGoal {
                     goal_x: goal.x,
@@ -161,7 +171,7 @@ impl PlannerCore {
         // ponytail: 全タイル投入は「未確定域の輪郭だけ入れる」より無駄がある。
         // 広域地図で背景の掃きが長すぎたら、finalize 済みの範囲を solve から
         // 受け取って輪郭のタイルだけ積むこと。
-        if stats.partial {
+        if stats.partial && !self.solve_only {
             self.dirty = true;
             match self.repair.as_mut() {
                 Some(r) => r.enqueue_all(),

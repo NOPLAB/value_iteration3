@@ -353,8 +353,8 @@ fn reaches_goal(p: &dyn PolicyView, cfg: &PlanConfig, from: PoseView) -> bool {
 struct SolveDirector<'a> {
     cfg: &'a PlanConfig,
     cancel: &'a AtomicBool,
-    /// 早期走り出しの起点 (None = 収束まで解いてから返す)。
-    from: Option<PoseView>,
+    /// 先読み中は切り替えまで起点が決まらないので、境界ごとに読む。
+    from: &'a dyn Fn() -> Option<PoseView>,
     on_progress: &'a mut dyn FnMut(&dyn PolicyView),
 }
 
@@ -368,7 +368,7 @@ impl SolveObserver for SolveDirector<'_> {
         }
         let p = probe.policy();
         (self.on_progress)(p);
-        if let Some(from) = self.from {
+        if let Some(from) = (self.from)() {
             if reaches_goal(p, self.cfg, from) {
                 return SolveFlow::Stop;
             }
