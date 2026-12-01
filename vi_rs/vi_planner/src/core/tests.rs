@@ -86,6 +86,85 @@ fn pose(x: f64, y: f64, yaw: f64) -> PoseView {
     PoseView { x, y, yaw_rad: yaw }
 }
 
+fn looping_plan(blocked: bool) -> (PlannerCore, PoseView, PoseView) {
+    let mut b = build(12);
+    b.grid.resolution = 0.3;
+    b.theta_cell_num = 12;
+    b.map_penalty = 10_000.0;
+    b.actions = vec![
+        Action::new("right arc", 0.3, -60.0, 0),
+        Action::new("left turn", 0.0, 60.0, 1),
+        Action::new("reverse", -0.3, 0.0, 2),
+        Action::new("forward", 0.9, 0.0, 3),
+    ];
+    let start = pose(1.72, 2.05, 0.0);
+    let goal = pose(2.62, 2.05, 0.0);
+    let mut field = ValueIteratorLocal::new(b.actions.clone(), 1);
+    field.base.set_map_with_occupancy_grid(&b.grid, b.theta_cell_num, 0.0, 0.0, 0.0, 0);
+    field.base.set_goal(goal.x, goal.y, 0);
+    for (x, heading, action) in [(5, 0, Some(0)), (6, 10, Some(1)), (6, 0, Some(2)), (8, 0, None)] {
+        let i = field.base.to_index(x, 6, heading) as usize;
+        let state = &mut field.base.states[i];
+        state.optimal_action = action;
+        state.final_state = action.is_none();
+        state.total_cost = if state.final_state { 0 } else { 10 << PROB_BASE_BIT };
+    }
+    if blocked {
+        // The only forward exit has free endpoints but crosses this occupied column.
+        for row in b.grid.data.chunks_exact_mut(12) {
+            row[7] = 100;
+        }
+    }
+    let mut core = PlannerCore::new(b, cfg());
+    core.cached = Some(CachedGoal {
+        goal_x: goal.x,
+        goal_y: goal.y,
+        goal_t_deg: 0,
+        field: Field::Dense(Box::new(field)),
+        partial: false,
+    });
+    (core, start, goal)
+}
+
+#[test]
+fn plan_reaches_goal_when_the_greedy_actions_return_to_the_same_pose() {
+    let (mut core, start, goal) = looping_plan(false);
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("escape via forward");
+    assert_eq!(path.first().map(|p| (p.x, p.y)), Some((start.x, start.y)));
+    assert_eq!(path.last().map(|p| (p.x, p.y)), Some((goal.x, goal.y)));
+}
+
+#[test]
+fn plan_does_not_escape_by_jumping_a_wall_between_free_endpoints() {
+    let (mut core, start, goal) = looping_plan(true);
+    assert!(matches!(
+        core.plan(start, goal, &AtomicBool::new(false)),
+        Err(PlanError::Rollout(RolloutStatus::LoopDetected)),
+    ));
+}
+
+#[test]
+fn plan_recovery_checks_unprocessed_scan_at_its_observation_pose() {
+    let (mut core, start, goal) = looping_plan(false);
+    let cancel = AtomicBool::new(false);
+    let scan = LaserScan { ranges: vec![1.0], ..LaserScan::default() };
+    let observed_at = pose(2.32, 1.05, std::f64::consts::FRAC_PI_2);
+    let result = core.plan_with_recovery_scan(start, goal, &cancel, &mut |_| {}, || {
+        Some((scan, observed_at))
+    });
+    assert!(matches!(result, Err(PlanError::Rollout(RolloutStatus::LoopDetected))));
+    assert!(core.plan(start, goal, &cancel).is_ok(), "the plan-only scan must not modify the core");
+}
+
+#[test]
+fn cancelled_loop_recovery_does_not_publish_a_path() {
+    let (mut core, start, goal) = looping_plan(false);
+    assert!(matches!(
+        core.plan(start, goal, &AtomicBool::new(true)),
+        Err(PlanError::Cancelled),
+    ));
+}
+
 #[test]
 fn compact_goal_with_no_goal_states_is_rejected_without_caching() {
     let mut b = build(40);

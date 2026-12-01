@@ -88,6 +88,15 @@ pub struct ScanObservation {
     pub pose: Option<PoseView>,
 }
 
+impl ScanObservation {
+    pub fn latest_posed(queue: &Mutex<Vec<Self>>) -> Option<(ViLaserScan, PoseView)> {
+        vi_planner::core::lock(queue)
+            .iter()
+            .rev()
+            .find_map(|obs| obs.pose.map(|pose| (obs.scan.clone(), pose)))
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Handles
 // ──────────────────────────────────────────────────────────────────────────────

@@ -97,6 +97,14 @@ the position and yaw margins have zero cost. Other values include the cost of
 the chosen action and any map or scan penalties. Cells next to occupied map
 cells receive a cost penalty; that band is not the robot's collision footprint.
 
+The global planner normally follows the chosen actions to build a path. If
+that rollout cycles, a bounded search tries other actions, using the value
+field to guide the search. It checks every returned segment against occupied
+and unknown cells in the planning grid, including the segment to the exact goal,
+and checks the latest scan when the footprint radius is nonzero. If no route
+is found within the search limits, planning still reports the loop. This does
+not change the policy or the local controller's action selection.
+
 Laser hits add costs in a local window around the robot. Traversed beams can
 reduce previous scan costs. The local Bellman sweeps repair both increases and
 decreases, and the global worker propagates the changes when enabled. Scan cost
@@ -127,7 +135,7 @@ file's `params_file` argument.
 | `map_penalty_radius` / `map_penalty` | `0.2` / `10000` | Map obstacle cost band in metres and its penalty |
 | `local_xy_range` | `1.0` | Local window half-width in metres |
 | `scan_penalty_radius` / `scan_penalty` | `0.1` / `10000` | Scan hit cost band in metres and its penalty; zero penalty disables hit cost injection |
-| `scan_collision_radius` | `0.2` | Greedy footprint radius in metres; `0` disables the scan collision check |
+| `scan_collision_radius` | `0.2` | Footprint radius in metres for greedy following and global loop recovery; `0` disables the scan check, but recovery still checks the centreline against the planning grid |
 | `control_frequency` | `10.0` | Follow loop frequency in Hz |
 | `follow_controller` | `greedy` | Local controller: `greedy`, `dwa`, or `mppi` |
 | `local_cpu_share` / `global_cpu_share` | `0.6` / `0.2` | CPU budgets in units of one thread; the global worker is single-threaded |

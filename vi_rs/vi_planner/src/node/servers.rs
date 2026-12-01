@@ -27,7 +27,7 @@ use rclrs::*;
 use super::follow_loop::{
     run_follow, run_goal, FollowProgress, FollowTuning, Outcome, RetryTuning,
 };
-use super::handles::Handles;
+use super::handles::{Handles, ScanObservation};
 use super::msg::{pose_view_from, poses_to_path, ros_grid_from, stop_cmd};
 
 /// アクションサーバと `/goal_pose` 購読が共有する配線材料。ゴールごとに変わる
@@ -159,14 +159,20 @@ pub fn plan_server(
                 std::thread::spawn(move || {
                     let mut core = lock(&h_t.core);
                     let mut last_viz: Option<Instant> = None;
-                    let result = core.plan_with_progress(start, goal, &my_cancel, &mut |vi| {
-                        let Some(v) = h_t.viz.as_ref() else { return };
-                        if !v.due(&mut last_viz) {
-                            return;
-                        }
-                        let g = vi_planner::core::value_grid_on(vi, v.threshold_steps);
-                        let _ = v.vf_pub.publish(ros_grid_from(&g, &frame_t, v.stamp()));
-                    });
+                    let result = core.plan_with_recovery_scan(
+                        start,
+                        goal,
+                        &my_cancel,
+                        &mut |vi| {
+                            let Some(v) = h_t.viz.as_ref() else { return };
+                            if !v.due(&mut last_viz) {
+                                return;
+                            }
+                            let g = vi_planner::core::value_grid_on(vi, v.threshold_steps);
+                            let _ = v.vf_pub.publish(ros_grid_from(&g, &frame_t, v.stamp()));
+                        },
+                        || ScanObservation::latest_posed(&h_t.scan_queue),
+                    );
                     // solve が走った場合のみ完成形を配信し直す。
                     if let (Ok((_, stats)), Some(v)) = (&result, h_t.viz.as_ref()) {
                         if stats.solved_now {

@@ -44,6 +44,7 @@ mod config;
 mod goal;
 mod local;
 mod propagation;
+mod rollout_recovery;
 mod solve;
 mod follow;
 mod global;

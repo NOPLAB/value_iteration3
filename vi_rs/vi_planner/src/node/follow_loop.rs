@@ -19,7 +19,7 @@ use vi_planner::core::{
     weighted_modes, Decision, PlanError,
 };
 
-use super::handles::FollowCtx;
+use super::handles::{FollowCtx, ScanObservation};
 use super::msg::{poses_to_path, ros_grid_from, stop_cmd};
 
 /// 制御ループのチューニング (Params から導出)。
@@ -187,7 +187,9 @@ pub fn run_follow(
         if let Some(pp) = plan_pub {
             let from = latest_pose.get();
             if let Some(from) = from {
-                match core.plan(from, goal, cancel) {
+                match core.plan_with_recovery_scan(from, goal, cancel, &mut |_| {}, || {
+                    ScanObservation::latest_posed(scan_queue)
+                }) {
                     Ok((poses, _)) => {
                         let stamp = pp.clock.now().to_sec_nanosec().unwrap_or((0, 0));
                         let _ =
