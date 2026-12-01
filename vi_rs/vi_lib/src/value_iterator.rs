@@ -566,6 +566,8 @@ fn action_cost<const REJECT_UNREACHED: bool>(
     cell_num_t: i32,
 ) -> u64 {
     let mut cost: u64 = 0;
+    let mut live_cost = 0u128;
+    let mut stay = 0u128;
     for tran in &a.state_transitions[s.it as usize] {
         let ix = s.ix + tran.dix;
         if ix < 0 || ix >= cell_num_x {
@@ -577,18 +579,39 @@ fn action_cost<const REJECT_UNREACHED: bool>(
         }
         let it = (tran.dit + cell_num_t) % cell_num_t;
         let after = &states[to_index_raw(ix, iy, it, cell_num_x, cell_num_t) as usize];
-        // MAX_COST is a sentinel, not a weightable successor value. The
-        // reference model intentionally keeps its original wrapping behavior.
-        if !after.free || (REJECT_UNREACHED && after.total_cost >= MAX_COST) {
+        if !after.free {
             return MAX_COST;
         }
-        cost = cost.wrapping_add(
-            after
-                .total_cost
-                .wrapping_add(after.penalty)
-                .wrapping_add(after.local_penalty)
-                .wrapping_mul(tran.prob as u64),
-        );
+        let weight = tran.prob as u64;
+        if REJECT_UNREACHED {
+            let weight = u128::from(weight);
+            if (ix, iy, it) == (s.ix, s.iy, s.it) {
+                stay += weight;
+            } else if after.total_cost >= MAX_COST {
+                return MAX_COST;
+            } else {
+                live_cost += u128::from(after.total_cost) * weight;
+            }
+            live_cost += (u128::from(after.penalty) + u128::from(after.local_penalty)) * weight;
+        } else {
+            cost = cost.wrapping_add(
+                after
+                    .total_cost
+                    .wrapping_add(after.penalty)
+                    .wrapping_add(after.local_penalty)
+                    .wrapping_mul(weight),
+            );
+        }
+    }
+    if REJECT_UNREACHED {
+        // Solve V = cost + p(stay)*V. A pure self-loop cannot reach a goal.
+        let base = u128::from(PROB_BASE);
+        if stay >= base {
+            return MAX_COST;
+        }
+        let adjusted = (live_cost + u128::from(a.cost) * base).saturating_sub(base * base);
+        let value = if stay == 0 { adjusted >> PROB_BASE_BIT } else { adjusted / (base - stay) };
+        return u64::try_from(value).unwrap_or(MAX_COST).min(MAX_COST);
     }
     // State.penalty already includes the original one-second action cost.
     // Replace it after averaging; probabilities sum to PROB_BASE, so the

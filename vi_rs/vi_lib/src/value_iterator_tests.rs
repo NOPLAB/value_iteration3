@@ -283,6 +283,46 @@ fn bellman_update_rejects_actions_with_unreached_successors() {
 }
 
 #[test]
+fn bellman_update_solves_self_transitions_only_with_a_reachable_exit() {
+    let half = i32::try_from(PROB_BASE / 2).unwrap();
+    for (transitions, exit, expected) in [
+        (
+            vec![StateTransition::new(0, 0, 0, half), StateTransition::new(1, 0, 0, half)],
+            0,
+            (7 * PROB_BASE, Some(0)),
+        ),
+        (
+            vec![StateTransition::new(0, 0, 0, half), StateTransition::new(1, 0, 0, half)],
+            MAX_COST,
+            (MAX_COST, None),
+        ),
+        (
+            vec![StateTransition::new(0, 0, 0, half * 2)],
+            0,
+            (MAX_COST, None),
+        ),
+    ] {
+        let mut action = single_action(0, 0, 0, 1).with_cost_seconds(0.5).unwrap();
+        action.state_transitions[0] = transitions;
+        let mut vi = ValueIterator::new(vec![action], 1);
+        vi.cell_num_x = 2;
+        vi.cell_num_y = 1;
+        vi.cell_num_t = 1;
+        vi.states = vec![
+            mk_state(0, 0, 0, true, MAX_COST, 3 * PROB_BASE),
+            mk_state(1, 0, 0, true, exit, 4 * PROB_BASE),
+        ];
+        // The extra penalties on staying and exiting are both 3s; add
+        // 0.5s per action and divide by the 1/2 chance of leaving.
+        vi.states[0].local_penalty = PROB_BASE;
+        assert_eq!(vi.bellman_update(0), Some(expected));
+        vi.value_iteration_at(0);
+        assert_eq!((vi.states[0].total_cost, vi.states[0].optimal_action), expected);
+        assert_eq!(vi.value_iteration_at(0), 0);
+    }
+}
+
+#[test]
 fn value_iteration_picks_min_and_records_action() {
     // 3x1 マップ θ=0。中央 (idx=1) から action0:dix=+1(隣 total=9), action1:dix=-1(隣 total=4)。
     let nt = 1usize;
