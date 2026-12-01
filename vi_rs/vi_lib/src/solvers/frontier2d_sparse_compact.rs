@@ -26,6 +26,7 @@ use crate::state::State;
 use crate::value_iterator::{final_t, final_xy, ValueIterator};
 
 use super::frontier2d_fused::{action_cost_fused, CpCells, Geom, UNREACHED};
+use super::frontier2d_pad::ActionTransitions;
 use super::frontier2d_par::n_threads;
 use super::frontier2d_sparse::rot_dilate;
 use super::{displacement, Frontier2D};
@@ -496,32 +497,70 @@ impl BlockStore {
             .sum()
     }
 
-    /// 並列非同期 G-S 用に、確保済みブロックの cp/pen/eval の生ポインタ表を作る（未確保は null）。
-    /// 返り値の `AtomicCpView` は当該ラウンド中（ブロックの確保/退避が起きない間）のみ有効。cp は
-    /// `AtomicU64` として in-place 原子書き込みし、pen/eval は読み取り専用（列単位配列）。
-    /// `Block::cp` は同ラウンド中に再確保（move）されないので生ポインタは安定（`Vec<u64>` と
-    /// `AtomicU64` は同一表現）。
-    fn atomic_view(&mut self) -> AtomicCpView {
+    /// ラウンド中だけ cp を行単位の原子スライスで借用する。未確保/退避済みの行は空スライス。
+    fn atomic_view(&mut self, row_bits: u32) -> AtomicCpView<'_> {
         let nb = self.blocks.len();
-        let mut cp = Vec::with_capacity(nb);
+        let padded_rows = self.n_pad / self.row_stride;
+        let mut cp = Vec::with_capacity(padded_rows);
         let mut pen = Vec::with_capacity(nb);
         let mut eval = Vec::with_capacity(nb);
         for b in self.blocks.iter_mut() {
             match b {
                 Some(blk) => {
-                    cp.push(blk.cp.as_mut_ptr().cast::<AtomicU64>());
-                    pen.push(blk.pen.as_ptr());
-                    eval.push(blk.eval.as_ptr());
+                    cp.extend(blk.cp.chunks_exact_mut(self.row_stride).map(|row| {
+                        // SAFETY: identical size/alignment; these rows are disjoint and
+                        // borrowed exclusively for the lifetime of the atomic view.
+                        unsafe {
+                            std::slice::from_raw_parts(row.as_mut_ptr().cast::<AtomicU64>(), row.len())
+                        }
+                    }));
+                    pen.push(blk.pen.as_slice());
+                    eval.push(blk.eval.as_slice());
                 }
                 None => {
-                    cp.push(std::ptr::null_mut());
-                    pen.push(std::ptr::null());
-                    eval.push(std::ptr::null());
+                    let rows = (padded_rows - cp.len()).min(BLOCK_ROWS);
+                    cp.extend(std::iter::repeat_n(&[][..], rows));
+                    pen.push(&[]);
+                    eval.push(&[]);
                 }
             }
         }
-        AtomicCpView { cp, pen, eval, chunk: self.chunk, nt: self.nt as usize }
+        AtomicCpView {
+            cp,
+            pen,
+            eval,
+            row_bits,
+            col_mask: (1 << row_bits) - 1,
+            cols_per_row: self.row_stride / self.nt as usize,
+        }
     }
+}
+
+/// The worker addresses rows with a power-of-two logical stride. Only the
+/// offsets change: there is no extra padding in the resident blocks.
+fn worker_transitions(g: &Geom, stride: i64) -> Vec<Vec<ActionTransitions>> {
+    // At x=0 every successor's padded column is in bounds, so division
+    // recovers dy even for transitions with a negative x or y offset.
+    let x0 = i64::from(g.mx) * i64::from(g.nt);
+    g.precomp
+        .iter()
+        .map(|action| {
+            action
+                .iter()
+                .map(|theta| ActionTransitions {
+                    cost_adjustment: theta.cost_adjustment,
+                    buckets: theta
+                        .buckets
+                        .iter()
+                        .map(|&(offset, prob)| {
+                            let dy = (x0 + offset).div_euclid(g.row_stride);
+                            (offset + dy * (stride - g.row_stride), prob)
+                        })
+                        .collect(),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 // AtomicU64 は u64 と同一表現（cp の生ポインタを AtomicU64 として読み書きする前提）。
@@ -530,54 +569,37 @@ const _: () = assert!(
         && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
 );
 
-/// `BlockStore` のブロック別 cp/pen/eval を生ポインタ表で束ねた並列ビュー（非同期 G-S 用）。cp は
-/// `Relaxed` 原子で in-place 読み書き、pen/eval は読み取り専用。フラット索引 `i` を `(block, offset)`
-/// に分解してアクセスする。`CpCells` を実装するので `action_cost_fused` がそのまま使える。
+/// `BlockStore` の cp/pen/eval を束ねた並列ビュー（非同期 G-S 用）。cp は
+/// `Relaxed` 原子で in-place 読み書き、pen/eval は読み取り専用。cp は行ポインタで参照し、
+/// `CpCells` の論理索引はシフトとマスクで `(row, offset)` に分ける。
 ///
-/// SAFETY: 当該ラウンド中はブロックの確保/退避が無く `Block::cp/pen/eval` のバッファは move されない。
 /// 列ごとに書き手は 1 スレッド（frontier をチャンク分割し列を排他割り当て）なので、同一セルへの
 /// 競合書き込みは無い。隣接読みは別列の原子 load（Relaxed）で、G-S は stale read を許容する。よって
 /// `frontier2d_fused` の `&[AtomicU64]` ビューと同じ健全性が成り立つ（固定点は単調降下で一意）。
-struct AtomicCpView {
-    cp: Vec<*mut AtomicU64>,
+struct AtomicCpView<'a> {
+    cp: Vec<&'a [AtomicU64]>,
     /// 列単位（index `off/nt`）のペナルティ配列。
-    pen: Vec<*const u64>,
+    pen: Vec<&'a [u64]>,
     /// 列単位の eval_ok θ ビットマスク配列。
-    eval: Vec<*const u64>,
-    chunk: usize,
-    nt: usize,
+    eval: Vec<&'a [u64]>,
+    row_bits: u32,
+    col_mask: usize,
+    cols_per_row: usize,
 }
 
-// SAFETY: 全アクセスは原子（cp）または読み取り専用（pen/eval）で、列ごと単一書き手の規律を守る。
-unsafe impl Send for AtomicCpView {}
-unsafe impl Sync for AtomicCpView {}
-
-impl AtomicCpView {
+impl AtomicCpView<'_> {
     #[inline(always)]
-    fn store(&self, i: usize, v: u64) {
-        let b = i / self.chunk;
-        // SAFETY: 確保済みブロックのみアクセス（ensure_window 済）、offset は chunk 内、AtomicU64==u64。
-        unsafe { (*self.cp[b].add(i - b * self.chunk)).store(v, Ordering::Relaxed) }
-    }
-    #[inline(always)]
-    fn pen(&self, i: usize) -> u64 {
-        let b = i / self.chunk;
-        let off = i - b * self.chunk;
-        unsafe { *self.pen[b].add(off / self.nt) }
-    }
-    #[inline(always)]
-    fn eval_ok(&self, i: usize) -> bool {
-        let b = i / self.chunk;
-        let off = i - b * self.chunk;
-        unsafe { ((*self.eval[b].add(off / self.nt)) >> (off % self.nt)) & 1 == 1 }
+    fn column_metadata(&self, row: usize, col: usize) -> (u64, u64) {
+        let b = row / BLOCK_ROWS;
+        let col = row % BLOCK_ROWS * self.cols_per_row + col;
+        (self.pen[b][col], self.eval[b][col])
     }
 }
 
-impl CpCells for AtomicCpView {
+impl CpCells for AtomicCpView<'_> {
     #[inline(always)]
     fn get(&self, i: usize) -> u64 {
-        let b = i / self.chunk;
-        unsafe { (*self.cp[b].add(i - b * self.chunk)).load(Ordering::Relaxed) }
+        self.cp[i >> self.row_bits][i & self.col_mask].load(Ordering::Relaxed)
     }
 }
 
@@ -618,37 +640,42 @@ fn ensure_window(store: &mut BlockStore, ix: i32, iy: i32, src: &dyn StateSource
 /// （非評価 θ は据え置き値で参入）＝ finalize の col_max 判定に使える真の列値域。窓ブロックは
 /// 呼び出し前に `ensure_window` 済み前提。
 fn relax_column_async_masked(
-    view: &AtomicCpView,
+    view: &AtomicCpView<'_>,
     g: &Geom,
+    transitions: &[Vec<ActionTransitions>],
     ix: i32,
     iy: i32,
     eval_mask: u64,
 ) -> (u64, u64, u64, u64) {
-    let pad_col = g.pad_col(ix, iy);
+    let row = (iy + g.my) as usize;
+    let col = (ix + g.mx) as usize;
+    let col_start = col * g.nt as usize;
+    let pad_col = ((row << view.row_bits) + col_start) as i64;
+    let (pen_self, eval) = view.column_metadata(row, col);
+    let eval_mask = eval_mask & eval;
+    let column = &view.cp[row][col_start..col_start + g.nt as usize];
     let mut ups = 0u64;
     let mut cmask = 0u64;
     let (mut mn, mut mx) = (MAX_COST, MAX_COST);
     let mut first = true;
-    for it in 0..g.nt {
-        let pad_idx = (pad_col + it as i64) as usize;
-        let cp_self = view.get(pad_idx);
-        let pen_self = view.pen(pad_idx);
+    for (it, cell) in column.iter().enumerate() {
+        let cp_self = cell.load(Ordering::Relaxed);
         let cur_v = if cp_self == UNREACHED {
             MAX_COST
         } else {
             cp_self.wrapping_sub(pen_self)
         };
         let eval_this = (eval_mask >> it) & 1 == 1;
-        let new_v = if eval_this && view.eval_ok(pad_idx) {
+        let new_v = if eval_this {
             let mut min_cost = MAX_COST;
-            for per_theta in g.precomp.iter() {
-                let c = action_cost_fused(view, &per_theta[it as usize], pad_col);
+            for per_theta in transitions {
+                let c = action_cost_fused(view, &per_theta[it], pad_col);
                 if c < min_cost {
                     min_cost = c;
                 }
             }
             if min_cost < cur_v {
-                view.store(pad_idx, min_cost.wrapping_add(pen_self)); // in-place 原子書き込み。
+                cell.store(min_cost.wrapping_add(pen_self), Ordering::Relaxed);
                 ups += 1;
                 cmask |= 1u64 << it;
                 min_cost
@@ -878,7 +905,7 @@ pub struct CompactStats {
 /// （`nthreads==1` なら単一ワーカー = 直列 G-S と同じ評価順、収束値は常に bit-exact）。
 /// `frontier2d_fused`/`frontier2d_sparse` の async + θマスクを out-of-core
 /// ブロックへ移植したもの。各ラウンド: ① 直列で frontier 全列の窓ブロックを `ensure_window` 確保
-/// ② 確保済みブロックの cp/pen/eval 生ポインタ表（`AtomicCpView`）を作り、各ワーカーが担当列を
+/// ② 確保済みブロックの cp/pen/eval の借用ビュー（`AtomicCpView`）を作り、各ワーカーが担当列を
 /// 評価して cp を **in-place 原子書き込み**。評価する θ は、窓 (±mx,±my) の前ラウンド変化マスクを
 /// OR gather → `rot_dilate(mt)` で得た依存集合だけ（`acc==0` の列は丸ごとスキップ）③ join 後に直列で
 /// col_min/col_max/live/変化マスク/次フロンティアを構築。
@@ -893,6 +920,8 @@ pub struct CompactStats {
 fn converge_band_async(
     store: &mut BlockStore,
     g: &Geom,
+    row_bits: u32,
+    transitions: &[Vec<ActionTransitions>],
     src: &dyn StateSource,
     nthreads: usize,
     nx: i32,
@@ -934,7 +963,7 @@ fn converge_band_async(
         // ② 並列 async G-S × θ疎評価。各列は 1 チャンク = 1 スレッドが排他担当（単一書き手）。
         //    戻り値は評価した列の `(i, mn, mx, ups, cmask)`。view/mask は本スコープ中 store を
         //    可変借用しない（確保/退避なし）。mask は読み取り専用（書きは③直列）。
-        let view = store.atomic_view();
+        let view = store.atomic_view(row_bits);
         const MIN_COLS_PER_THREAD: usize = 64;
         let eff = nthreads.min((frontier.len() / MIN_COLS_PER_THREAD).max(1));
         let chunk = frontier.len().div_ceil(eff).max(1);
@@ -970,7 +999,7 @@ fn converge_band_async(
                                     rot_dilate(acc, mt, nt)
                                 };
                                 let (mn, mx_, ups, cmask) =
-                                    relax_column_async_masked(view_ref, g, ix, iy, eval_mask);
+                                    relax_column_async_masked(view_ref, g, transitions, ix, iy, eval_mask);
                                 out.push((i, mn, mx_, ups, cmask));
                             }
                             out
@@ -980,7 +1009,7 @@ fn converge_band_async(
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             })
         };
-        drop(view); // 生ポインタ表を破棄してから store/mask を可変アクセスする。
+        drop(view); // store の借用はワーカーの join 後に解放する。
         // ③ 直列 apply: 前ラウンドのマスクをゼロ化 → 今ラウンドの in-band 変化マスクを store。
         for &(x, y) in &prev_cells {
             mask[midx(x as i32, y as i32)] = 0;
@@ -1342,6 +1371,9 @@ fn solve_compact_core(
     let mut frontier = dilator.dilate(&seed_cells, dx, dy);
 
     let mut store = BlockStore::new(g, src);
+    let stride = (g.row_stride as usize).next_power_of_two();
+    let row_bits = stride.trailing_zeros();
+    let transitions = worker_transitions(g, stride as i64);
     let band = band_override.unwrap_or_else(|| couple_margin(g, store.max_pen));
 
     // 列ごとの現在値域と final フラグ。seed セル（final、value=0）で初期化する。
@@ -1370,7 +1402,7 @@ fn solve_compact_core(
         //    async G-S × θマスク疎評価（nthreads==1 は単一ワーカー）。max_iter 到達なら
         //    'outer を false で抜ける。 ──
         let band_ok = converge_band_async(
-            &mut store, g, src, nthreads, nx, dx, dy, t, max_iter, cancel, &mut dilator,
+            &mut store, g, row_bits, &transitions, src, nthreads, nx, dx, dy, t, max_iter, cancel, &mut dilator,
             &mut frontier, &mut col_min, &mut col_max, &col_final, &mut reached, &mut live,
             &mut iters, &mut total_updates, &mut mask, mw, mt, full_mask,
         );
