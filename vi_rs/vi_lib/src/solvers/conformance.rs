@@ -129,8 +129,8 @@ fn conformance_action_costs_choose_cheaper_action_and_keep_penalties() {
                     .with_cost_seconds(seconds)
                     .unwrap();
                 action.state_transitions = vec![vec![StateTransition::new(
-                    1,
                     0,
+                    1,
                     0,
                     i32::try_from(PROB_BASE).unwrap(),
                 )]];
@@ -140,47 +140,59 @@ fn conformance_action_costs_choose_cheaper_action_and_keep_penalties() {
         let mut vi = ValueIterator::new(actions, 1);
         let map = OccupancyGrid {
             width: 3,
-            height: 1,
+            height: 9,
             resolution: 1.0,
             origin_x: 0.0,
             origin_y: 0.0,
             origin_quat: Default::default(),
-            data: vec![0; 3],
+            data: [100, 0, 100].repeat(9),
         };
         vi.cell_num_x = 3;
-        vi.cell_num_y = 1;
+        vi.cell_num_y = 9;
         vi.cell_num_t = 1;
         vi.xy_resolution = 1.0;
         vi.t_resolution = 360.0;
-        vi.states = (0..3)
-            .map(|x| crate::State::from_occupancy(x, 0, 0, &map, 0, 0.0, 3))
+        vi.states = (0..9)
+            .flat_map(|y| (0..3).map(move |x| (x, y)))
+            .map(|(x, y)| crate::State::from_occupancy(x, y, 0, &map, 0, 0.0, 3))
             .collect();
         vi.set_sweep_orders();
-        vi.states[1].penalty = 4 * PROB_BASE;
-        vi.states[1].local_penalty = 2 * PROB_BASE;
-        vi.states[2].final_state = true;
-        vi.states[2].total_cost = 0;
+        // With one row of padding, the transition from row 6 to 7 crosses
+        // an 8-row compact block boundary.
+        let index = |y: usize| 3 * y + 1;
+        let upstream = index(6);
+        let before_goal = index(7);
+        let goal = index(8);
+        vi.states[before_goal].penalty = 4 * PROB_BASE;
+        vi.states[before_goal].local_penalty = 2 * PROB_BASE;
+        vi.states[goal].final_state = true;
+        vi.states[goal].total_cost = 0;
 
         let stats = solve(&mut vi, solver, MAX_ITER);
 
         assert!(stats.converged, "{name}");
-        assert_eq!(vi.states[0].total_cost, 6 * PROB_BASE, "{name}: upstream");
-        assert_eq!(vi.states[1].total_cost, PROB_BASE / 2, "{name}: goal step");
+        assert_eq!(vi.states[upstream].total_cost, 6 * PROB_BASE, "{name}: upstream");
+        assert_eq!(vi.states[before_goal].total_cost, PROB_BASE / 2, "{name}: goal step");
         assert_eq!(
-            vi.states[0].optimal_action,
+            vi.states[upstream].optimal_action,
             Some(1),
             "{name}: upstream policy"
         );
-        assert_eq!(vi.states[1].optimal_action, Some(1), "{name}: goal policy");
-        assert_eq!(vi.states[2].total_cost, 0, "{name}: pinned goal");
+        assert_eq!(vi.states[before_goal].optimal_action, Some(1), "{name}: goal policy");
+        assert_eq!(vi.states[goal].total_cost, 0, "{name}: pinned goal");
     }
 }
 
 #[test]
 fn conformance_nonuniform_costs_match_reference_on_stochastic_transitions() {
     let costs = [1.0, 2.0, 0.5, 1.5, 0.75, 3.0];
+    let (w, h) = (23, 20);
+    let mut occ = vec![0; (w * h) as usize];
+    for row in occ.chunks_exact_mut(w as usize).take(13) {
+        row[5..11].fill(100);
+    }
     let configured = || {
-        let mut vi = make_vi(12, 10, vec![0; 120]);
+        let mut vi = make_vi(w, h, occ.clone());
         vi.actions = vi
             .actions
             .into_iter()
@@ -191,24 +203,22 @@ fn conformance_nonuniform_costs_match_reference_on_stochastic_transitions() {
     };
     let mut exact = configured();
     run_reference_to_fixed_point(&mut exact);
+    assert!(exact.states.iter().any(|s| s.iy >= 16 && s.total_cost < REACH));
+    assert!(exact.states.iter().any(|s| s.ix >= 11 && s.total_cost < REACH));
     for (name, solver) in all_solvers() {
         let mut vi = configured();
         let stats = solve(&mut vi, solver, MAX_ITER);
         assert!(stats.converged, "{name}");
         for (i, (expected, actual)) in exact.states.iter().zip(&vi.states).enumerate() {
             if expected.total_cost < REACH {
+                assert!(actual.total_cost < REACH, "{name}: reachable @ {i}");
                 if solver.caps().exact {
-                    assert_eq!(
-                        actual.total_cost, expected.total_cost,
-                        "{name}: value @ {i}"
-                    );
-                    assert_eq!(
-                        actual.optimal_action, expected.optimal_action,
-                        "{name}: policy @ {i}"
-                    );
-                } else {
-                    assert!(actual.total_cost < REACH, "{name}: reachable @ {i}");
+                    assert_eq!(actual.total_cost, expected.total_cost, "{name}: value @ {i}");
+                    assert_eq!(actual.optimal_action, expected.optimal_action, "{name}: policy @ {i}");
                 }
+            } else if !expected.free {
+                assert_eq!(actual.total_cost, MAX_COST, "{name}: obstacle @ {i}");
+                assert_eq!(actual.optimal_action, None, "{name}: obstacle policy @ {i}");
             }
         }
     }
