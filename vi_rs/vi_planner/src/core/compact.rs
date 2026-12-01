@@ -611,7 +611,7 @@ impl PlannerCore {
         &self,
         goal: &PoseView,
         goal_t_deg: i32,
-        from: Option<PoseView>,
+        from: &dyn Fn() -> Option<PoseView>,
         stats: &mut SolveStats,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),

@@ -33,7 +33,7 @@ impl PlannerCore {
         vi.base.set_goal(goal.x, goal.y, goal_t_deg);
 
         let mut director =
-            SolveDirector { cfg: &self.cfg, cancel, from, on_progress: on_chunk };
+            SolveDirector { cfg: &self.cfg, cancel, from: &|| from, on_progress: on_chunk };
         let out =
             solve_observed(&mut vi.base, self.cfg.solver, self.cfg.max_solve_iter, &mut director);
         stats.iters = out.iters;
@@ -98,7 +98,7 @@ impl PlannerCore {
         vi.base.set_goal_region(targets, radius);
 
         let mut director =
-            SolveDirector { cfg: &self.cfg, cancel, from: None, on_progress: &mut |_| {} };
+            SolveDirector { cfg: &self.cfg, cancel, from: &|| None, on_progress: &mut |_| {} };
         let out =
             solve_observed(&mut vi.base, self.cfg.solver, self.cfg.max_solve_iter, &mut director);
         stats.iters = out.iters;

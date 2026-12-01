@@ -1819,6 +1819,48 @@ fn the_next_waypoint_is_adopted_without_solving_again() {
     assert!(core.is_cached_goal(wps[1]));
 }
 
+#[test]
+fn a_ready_dense_prefetch_is_adopted_even_when_cancelled() {
+    let previous = pose(0.5, 0.5, 0.0);
+    let goal = pose(1.0, 1.0, 0.0);
+    let pf = Prefetcher::spawn(build(32), cfg());
+    pf.set_waypoints(vec![previous, goal]);
+    let mut core = PlannerCore::new(build(32), cfg()).with_prefetch(pf.clone());
+    core.prepare_goal(previous, &AtomicBool::new(false)).expect("prepare previous goal");
+    pf.wait_until_ready();
+
+    let stats = core.prepare_goal(goal, &AtomicBool::new(true)).expect("adopt the ready field");
+
+    assert!(stats.adopted && core.is_cached_goal(goal));
+}
+
+#[test]
+fn compact_prefetch_hands_off_a_reachable_field_before_convergence() {
+    let previous = pose(4.0, 4.0, 0.0);
+    let goal = pose(1.0, 1.0, 0.0);
+    let cancel = AtomicBool::new(false);
+    let mut full = PlannerCore::new(build(128), cfg_compact());
+    full.plan(previous, goal, &cancel).expect("full plan");
+
+    let mut core = PlannerCore::new(build(128), cfg_early_compact());
+    core.prepare_goal(previous, &cancel).expect("solve the previous waypoint");
+    let pf = Prefetcher::spawn(build(128), cfg_compact());
+    pf.set_waypoints(vec![previous, goal]);
+    let mut core = core.with_prefetch(pf);
+    core.request_next(previous);
+
+    let (path, stats) = core.plan(previous, goal, &cancel).expect("adopt and plan");
+
+    assert!(stats.adopted && stats.partial, "expected a partial prefetch, got {stats:?}");
+    assert!(path.len() > 2);
+    let far = pose(6.0, 6.0, 0.0);
+    assert_eq!(compact_value_at(&core, far), MAX_COST);
+    assert!(compact_value_at(&full, far) < MAX_COST);
+    finish_in_background(&mut core, 100_000);
+    assert!(!core.is_partial());
+    assert_eq!(compact_values(&core), compact_values(&full));
+}
+
 /// 受け取った場が「自分で解いた場」と同じに扱われること。とくに compact の
 /// 追従パッチは solve の中ではなく外で作るようにしてあるので、**1 点目から
 /// 受け取っても**追従できる (パッチが無いと decide は NoAction しか返さない)。
