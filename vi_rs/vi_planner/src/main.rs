@@ -117,7 +117,7 @@ fn main() -> Result<()> {
                 .then(|| Duration::from_secs_f64(params.external_pose_max_age_sec)),
         ),
         localizer: Mutex::new(localizer),
-        scan_queue: Mutex::new(Vec::new()),
+        scan_queue: Mutex::default(),
         cmd_pub: node.create_publisher::<geometry_msgs::msg::Twist>("cmd_vel".keep_last(1))?,
         est_pub: node
             .create_publisher::<geometry_msgs::msg::PoseStamped>("viola_pose".keep_last(1))?,
@@ -243,14 +243,7 @@ fn main() -> Result<()> {
                     h.latest_pose.set(p);
                     p
                 };
-                {
-                    let mut q = lock(&h.scan_queue);
-                    // 制御ループが止まっていても際限なく溜めない (最新を優先)。
-                    if q.len() >= 10 {
-                        q.remove(0);
-                    }
-                    q.push(ScanObservation { scan, pose: est });
-                }
+                lock(&h.scan_queue).push(ScanObservation { scan, pose: est });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }

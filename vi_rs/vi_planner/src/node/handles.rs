@@ -88,12 +88,29 @@ pub struct ScanObservation {
     pub pose: Option<PoseView>,
 }
 
-impl ScanObservation {
-    pub fn latest_posed(queue: &Mutex<Vec<Self>>) -> Option<(ViLaserScan, PoseView)> {
-        vi_planner::core::lock(queue)
-            .iter()
-            .rev()
-            .find_map(|obs| obs.pose.map(|pose| (obs.scan.clone(), pose)))
+#[derive(Default)]
+pub struct ScanQueue {
+    pending: Vec<ScanObservation>,
+    latest_posed: Option<(ViLaserScan, PoseView)>,
+}
+
+impl ScanQueue {
+    pub fn push(&mut self, observation: ScanObservation) {
+        if let Some(pose) = observation.pose {
+            self.latest_posed = Some((observation.scan.clone(), pose));
+        }
+        if self.pending.len() >= 10 {
+            self.pending.remove(0);
+        }
+        self.pending.push(observation);
+    }
+
+    pub fn take_pending(&mut self) -> Vec<ScanObservation> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn latest_posed(&self) -> Option<(ViLaserScan, PoseView)> {
+        self.latest_posed.clone()
     }
 }
 
@@ -111,7 +128,7 @@ pub struct Handles {
     /// (follow ループ・plan サーバ) は従来どおり latest_pose だけを見る。
     /// **核の Mutex とは別**: solve 中も scan から更新され続ける必要がある。
     pub localizer: Mutex<Loc>,
-    pub scan_queue: Mutex<Vec<ScanObservation>>,
+    pub scan_queue: Mutex<ScanQueue>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
     /// 表示専用の経路 (`plan`)。standalone のときだけ Some。
@@ -200,7 +217,7 @@ pub struct FollowCtx<'a> {
     pub core: &'a Mutex<PlannerCore>,
     pub latest_pose: &'a PoseSlot,
     pub localizer: &'a Mutex<Loc>,
-    pub scan_queue: &'a Mutex<Vec<ScanObservation>>,
+    pub scan_queue: &'a Mutex<ScanQueue>,
     pub cmd_pub: &'a Publisher<geometry_msgs::msg::Twist>,
     /// 表示専用の経路。None なら出さない (`follow_path` 構成では BT 側の
     /// `compute_path_to_pose` が出すので不要)。

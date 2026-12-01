@@ -27,7 +27,7 @@ use rclrs::*;
 use super::follow_loop::{
     run_follow, run_goal, FollowProgress, FollowTuning, Outcome, RetryTuning,
 };
-use super::handles::{Handles, ScanObservation};
+use super::handles::Handles;
 use super::msg::{pose_view_from, poses_to_path, ros_grid_from, stop_cmd};
 
 /// アクションサーバと `/goal_pose` 購読が共有する配線材料。ゴールごとに変わる
@@ -171,7 +171,7 @@ pub fn plan_server(
                             let g = vi_planner::core::value_grid_on(vi, v.threshold_steps);
                             let _ = v.vf_pub.publish(ros_grid_from(&g, &frame_t, v.stamp()));
                         },
-                        || ScanObservation::latest_posed(&h_t.scan_queue),
+                        || lock(&h_t.scan_queue).latest_posed(),
                     );
                     // solve が走った場合のみ完成形を配信し直す。
                     if let (Ok((_, stats)), Some(v)) = (&result, h_t.viz.as_ref()) {
