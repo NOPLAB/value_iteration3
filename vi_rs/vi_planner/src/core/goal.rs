@@ -237,6 +237,18 @@ impl PlannerCore {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
+        self.plan_with_recovery_scan(start, goal, cancel, on_chunk, || None)
+    }
+
+    /// Read the latest queued, posed scan only if recovery is needed, after solving.
+    pub fn plan_with_recovery_scan(
+        &mut self,
+        start: PoseView,
+        goal: PoseView,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&dyn PolicyView),
+        pending_scan: impl FnOnce() -> Option<(LaserScan, PoseView)>,
+    ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
@@ -251,6 +263,17 @@ impl PlannerCore {
             // 時間はあるので、失う仕事より繰り返す失敗のほうが高い)。
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
+        }
+        if r.status == RolloutStatus::LoopDetected {
+            let pending = pending_scan().map(|(scan, pose)| {
+                let mut collision = ScanCollision::default();
+                collision.observe(&scan, pose);
+                collision
+            });
+            let collision = pending.as_ref().unwrap_or(&self.scan_collision);
+            if let Some(poses) = self.recover_rollout(start, &r.poses, cancel, collision)? {
+                r = Rollout { poses, status: RolloutStatus::ReachedGoal };
+            }
         }
         if !r.reached_goal() {
             return Err(PlanError::Rollout(r.status));
@@ -297,4 +320,20 @@ impl PlannerCore {
         }
     }
 
+    fn recover_rollout(
+        &self,
+        start: PoseView,
+        tried: &[PathPose],
+        cancel: &AtomicBool,
+        collision: &ScanCollision,
+    ) -> Result<Option<Vec<PathPose>>, PlanError> {
+        let Some(cached) = self.cached.as_ref() else { return Ok(None) };
+        let search = |policy: &dyn PolicyView| {
+            super::rollout_recovery::Search::new(self, policy, collision).plan(start, tried, cancel)
+        };
+        match &cached.field {
+            Field::Dense(vi) => search(&vi.base),
+            Field::Compact(f) => search(&f.policy()),
+        }
+    }
 }
