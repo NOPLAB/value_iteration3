@@ -87,6 +87,35 @@ fn pose(x: f64, y: f64, yaw: f64) -> PoseView {
 }
 
 #[test]
+fn compact_goal_with_no_goal_states_is_rejected_without_caching() {
+    let mut b = build(40);
+    for row in b.grid.data.chunks_exact_mut(40).skip(16).take(9) {
+        row[16..25].fill(100);
+    }
+    let goal = pose(1.025, 1.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+
+    let result = core.prepare_goal(goal, &AtomicBool::new(false));
+
+    assert!(
+        matches!(result, Err(PlanError::NoGoalStates)),
+        "an empty value field cannot be used for following: {result:?}"
+    );
+    assert!(!core.is_cached_goal(goal));
+}
+
+#[test]
+fn compact_goal_with_only_goal_states_can_finish_in_place() {
+    let mut b = build(40);
+    b.grid.data.fill(100);
+    b.grid.data[20 * 40 + 20] = 0;
+    let goal = pose(1.025, 1.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+
+    assert!(core.plan(goal, goal, &AtomicBool::new(false)).is_ok());
+}
+
+#[test]
 fn try_lock_until_waits_out_a_short_hold_but_not_past_the_deadline() {
     let m = Arc::new(Mutex::new(0));
     let held = lock(&m);
@@ -1937,6 +1966,8 @@ fn managed_field_scaled(compact: bool, scale: i32) -> PlannerCore {
     b.grid.resolution = 0.1 / scale as f64;
     b.grid = vi_lib::bridge::downsample_occupancy(&b.grid, scale);
     b.theta_cell_num = 8;
+    // このフィクスチャではゴール圏の外まで値が伝播する必要がある。
+    b.goal_margin_radius = 0.35;
     b.actions = vec![
         Action::new("forward", 0.2, 0.0, 0),
         Action::new("back", -0.1, 0.0, 1),

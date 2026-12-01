@@ -572,7 +572,9 @@ impl TileVi {
                     for it in 0..nt {
                         let idx = to_index_raw(lx, ly, it, side, nt) as usize;
                         let Some((c, a)) =
-                            min_action_cost(&self.vi.states, &self.vi.actions, idx, side, side, nt)
+                            min_action_cost::<false>(
+                                &self.vi.states, &self.vi.actions, idx, side, side, nt,
+                            )
                         else {
                             continue;
                         };
