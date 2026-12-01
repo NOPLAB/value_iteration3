@@ -1,45 +1,146 @@
-# Development
+# value_iteration3
 
-## Nix shell
+A ROS 2 planner and controller that use value iteration to drive a robot to a
+goal. `vi_planner` reads an occupancy grid and computes the cost of reaching the
+goal from each free cell and heading. The same value field provides the global
+path and guides the robot from its current pose.
 
-Run `nix-shell` from the repository root for the C compiler, Make, Cargo, Rust,
-rustfmt, Clippy, rust-analyzer, pkg-config, Git, and the Docker client. The Rust
-tools come from the same `<nixpkgs>` as the shell; no rustup setup is required.
-Tool versions follow your configured Nixpkgs channel.
+The ROS node is written in Rust. This repository also contains the Rust solvers,
+an FPGA implementation and a C host reference.
 
-```sh
-nix-shell
-make test-host
-make rs-test
+## What you need running
+
+- A map publisher on `/map` (`nav_msgs/msg/OccupancyGrid`). It must use
+  transient-local durability so the node can receive the map at startup.
+- A robot pose in the map frame on `/mcl_pose`
+  (`geometry_msgs/msg/PoseWithCovarianceStamped`). Set `pose_topic:=amcl_pose`
+  to use AMCL. The default localizer reads this topic, not a `map` → `base_link`
+  TF. The node can also estimate its own pose from scans when configured to do so.
+- A laser scanner publishing `sensor_msgs/msg/LaserScan` on `/scan` for local
+  obstacle handling. The node interprets scan bearings relative to the robot
+  pose, so the scan must be aligned with the robot frame.
+- A base or simulator that accepts `geometry_msgs/msg/Twist` on `/cmd_vel`.
+  In Nav2 bringup, the launch file routes commands through the velocity smoother.
+
+## Build and run
+
+From the repository root, with Docker running:
+
+```bash
+make ros2-docker
+make ros2-build
+make ros2-shell
 ```
 
-ROS2 CI builds and tests the planner on Humble, Jazzy, and Lyrical. To run the
-same Docker targets locally, run `make ros2-docker` followed by `make ros2-test`
-(Humble by default). For Jazzy or Lyrical, pass `VI_ROS_DISTRO=jazzy` or
-`VI_ROS_DISTRO=lyrical` to both commands in a separate checkout.
-A running Docker daemon is required. This shell does not install native ROS2,
-MATLAB, Vivado, or Vitis.
+Inside the shell, source the installed workspace:
 
-If a generated `.cargo/config.toml` from a ROS2 build is present, run host Cargo
-commands from outside the repository with `--manifest-path`, as described below.
+```bash
+source /ros2_rust_ws/install/local_setup.bash
+source /workspace/vi_ros2_ws/install/local_setup.bash
+```
 
-## vi_planner runtime parameters
+**Without Nav2:** run the node in standalone mode. Make sure the map, pose, scan,
+and base topics are reachable from the container.
 
-`vi_rs/vi_planner` serves the ROS2 planning and following actions from one value
-field. Parameters are declared in `src/node/params.rs`.
+```bash
+ros2 run vi_planner vi_planner --ros-args -p standalone:=true
+```
+
+From another shell in the same ROS graph, send a goal in the `map` frame.
+Choose a reachable point on your map in place of the example coordinates:
+
+```bash
+ros2 topic pub --once /goal_pose geometry_msgs/msg/PoseStamped \
+  '{header: {frame_id: map}, pose: {position: {x: 2.5, y: 1.5}, orientation: {w: 1.0}}}'
+```
+
+The first goal can take time to solve on a large map. The follower stops while
+waiting for a pose or usable action, and at the goal.
+
+**With Nav2:** install Nav2 in the ROS environment and use the supplied
+[navigation launch file](vi_rs/vi_planner/launch/navigation_launch.py) in place
+of Nav2's `navigation_launch.py`. The Docker build does not install this launch
+file into the package share directory, so launch it by path from the checkout.
+Provide your robot's Nav2 parameter file:
+
+```bash
+ros2 launch /workspace/vi_rs/vi_planner/launch/navigation_launch.py \
+  params_file:=/path/to/nav2.yaml
+```
+
+The default `local_planner:=vi` replaces both Nav2's planner and controller
+servers. With `local_planner:=nav2`, `vi_planner` serves only global planning
+and Nav2 handles path following. Do not start a second server for the same action.
+
+## Topics and actions
+
+Names shown are for a standalone node without a namespace.
+
+| Name | Type | Role |
+|---|---|---|
+| `/map` | `nav_msgs/msg/OccupancyGrid` | Map read at startup |
+| `/mcl_pose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | Robot pose in the map frame |
+| `/scan` | `sensor_msgs/msg/LaserScan` | Local obstacle observations, best-effort QoS |
+| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | Goal position and yaw in standalone mode |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | Motion or stop command, 10 Hz by default while following |
+| `/value_function` | `nav_msgs/msg/OccupancyGrid` | Value field visualization |
+| `/viola_pose` | `geometry_msgs/msg/PoseStamped` | Pose estimate published by the node |
+| `/compute_path_to_pose` | `nav2_msgs/action/ComputePathToPose` | Compute a global path |
+| `/follow_path` | `nav2_msgs/action/FollowPath` | Follow the policy toward the final pose of the supplied path; requires `follow: true` |
+| `/navigate_to_pose` | `nav2_msgs/action/NavigateToPose` | Plan and follow a goal in standalone mode |
+| `/follow_waypoints` | `nav2_msgs/action/FollowWaypoints` | Visit an ordered list of goals in standalone mode |
+
+## How planning and scan updates work
+
+The field stores values for both map cells and heading bins. Goal states inside
+the position and yaw margins have zero cost. Other values include the cost of
+the chosen action and any map or scan penalties. Cells next to occupied map
+cells receive a cost penalty; that band is not the robot's collision footprint.
+
+Laser hits add costs in a local window around the robot. Traversed beams can
+reduce previous scan costs. The local Bellman sweeps repair both increases and
+decreases, and the global worker propagates the changes when enabled. Scan cost
+changes do not discard the current policy while repair is in progress. With
+`global_sweep: false`, local updates keep the global field frozen.
+
+The default `greedy` follower also checks its circular footprint along the
+next second of motion against the latest scan hits, projected from the
+observation pose. If the chosen action is blocked, it tries the lowest-cost
+unblocked action or stops. An action can move away from a hit already inside
+the footprint. This check is independent of `scan_penalty` and
+`scan_quality_gate`. It does not change the global plan and does not apply to
+DWA, MPPI, or QMDP.
+
+## Parameters
+
+These are built-in defaults. See [the parameter definitions](vi_rs/vi_planner/src/node/params.rs)
+for the full list. Put overrides under `vi_planner.ros__parameters` in a ROS 2
+YAML file, then pass it with `--ros-args --params-file` or use the Nav2 launch
+file's `params_file` argument.
 
 | Parameter | Default | Meaning |
-| --- | --- | --- |
-| `map_penalty_radius` | `0.2` | Map obstacle cost band radius in metres, finite and nonnegative. |
-| `map_penalty` | `10000` | Map obstacle margin cost, integer from 0 to 1000000000. |
-| `scan_penalty_radius` | `0.1` | Scan hit band radius in metres. |
-| `scan_penalty` | `10000` | Integer scan hit cost, from 0 to 1000000000 inclusive; 0 disables hit injection. |
-| `scan_collision_radius` | `0.2` | Circular footprint radius in metres for greedy following. Set it to match the robot; 0 disables the check. |
-| `local_cpu_share` | `0.6` | Local CPU thread-equivalent share (CPU seconds per wall second); any finite positive number. |
-| `global_cpu_share` | `0.2` | Global single-thread CPU share (CPU seconds per wall second), in (0, 1]. |
-| `action_costs_s` | `1.0` for each action | Traversal cost in seconds, parallel to `action_names`. |
+|---|---|---|
+| `global_frame` | `map` | Map and goal frame |
+| `pose_topic` / `scan_topic` | `mcl_pose` / `scan` | Robot pose and scan inputs |
+| `theta_cell_num` | `60` | Number of heading bins |
+| `goal_margin_radius` / `goal_margin_theta` | `0.3` / `15.0` | Goal tolerances in metres and degrees |
+| `map_penalty_radius` / `map_penalty` | `0.2` / `10000` | Map obstacle cost band in metres and its penalty |
+| `local_xy_range` | `1.0` | Local window half-width in metres |
+| `scan_penalty_radius` / `scan_penalty` | `0.1` / `10000` | Scan hit cost band in metres and its penalty; zero penalty disables hit cost injection |
+| `scan_collision_radius` | `0.2` | Greedy footprint radius in metres; `0` disables the scan collision check |
+| `control_frequency` | `10.0` | Follow loop frequency in Hz |
+| `follow_controller` | `greedy` | Local controller: `greedy`, `dwa`, or `mppi` |
+| `local_cpu_share` / `global_cpu_share` | `0.6` / `0.2` | CPU budgets in units of one thread; the global worker is single-threaded |
+| `standalone` | `false` | Enable goal pose, navigation, and waypoint inputs without Nav2 |
 
-The complete default action table is:
+Use `map_penalty_radius` and `map_penalty` in place of `safety_radius` and
+`safety_radius_penalty` from older configurations. The old names have no aliases.
+`local_cpu_share: 4.0` budgets the equivalent of four threads, not a fraction of
+all host threads or a guarantee of speedup.
+
+## Actions
+
+The built-in action table is:
 
 ```yaml
 vi_planner:
@@ -50,57 +151,61 @@ vi_planner:
     action_costs_s:      [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 ```
 
-All four arrays must have the same nonzero length. When `action_costs_s` is
-omitted, it defaults to one second for each configured action name, including
-custom action counts. Each cost must be finite, positive, at most 1,000,000
-seconds, and large enough to survive quantization. Costs round down to fixed-point
-units of `1 / PROB_BASE` seconds (`PROB_BASE = 2^18 = 262144`), so the minimum
-accepted cost is `1 / 262144` seconds, approximately 3.815 microseconds.
-The upper bound keeps an individual cost within the solvers' reachable-value
-range; accumulated path costs still have that range limit.
+The arrays must have the same nonzero length. Negative distance means backward
+and negative rotation means clockwise. If `action_costs_s` is omitted, every
+configured action costs one second. Costs must be finite and positive, with a
+range from `1 / 262144` to `1,000,000` seconds. They round down to multiples of
+`1 / 262144` seconds. The costs affect which policy is chosen; they do not change
+the speed or duration of an individual action.
 
-These values describe the planning objective in seconds. They do not change
-motion duration, control frequency, forward distance, rotation, or the velocities
-derived from the motion table. The default equal costs preserve the existing
-objective of minimizing action count.
+## ROS 2 tests
 
-For example, `local_cpu_share: 4.0` budgets the equivalent of four CPU threads,
-and `0.6` budgets 60% of one thread. It requests `ceil(share)` helper threads
-independently of the host's available parallelism; fewer work chunks may use
-fewer helpers. The share is not a fraction of all host threads.
-The global worker remains single-threaded: `global_cpu_share: 0.2` budgets 20%
-of one thread. Local helpers calculate a synchronous Jacobi pass on
-one immutable local snapshot outside the core mutex. One checked commit publishes
-the pass; changes to the goal, owner, window, or scan inputs reject stale results.
-The default single-thread path retains its existing in-place sweep order.
-CPU pacing includes the helpers' thread CPU times and excludes lock waits.
-Thread creation, snapshot copying, and small windows limit practical speedup;
-the share is a CPU budget, not a guaranteed utilization or speedup.
+```bash
+make ros2-docker
+make ros2-test
+```
 
-Migrate `safety_radius` to `map_penalty_radius` and `safety_radius_penalty` to
-`map_penalty`; the old ROS parameter names have no aliases. The map radius applies
-to the cost band around occupied map cells, including the base band used by
-localization uncertainty inflation. It does not specify a collision footprint.
+The test target builds and installs the release node, runs the planner core
+tests, then drives the installed node through ROS actions. The integration test
+checks stopping while waiting, cancellation, resuming on a pose update, and
+handling a scan after the robot's pose changes.
 
-Scan cost is represented exactly as `scan_penalty * 2^18`, with no power-of-two
-rounding. Localization quality attenuates the configured strength by right shifts,
-with a minimum of one cost unit when enabled; beam traversal still halves existing
-fixed-point penalties. Compact planning stores exact theta-uniform penalties in
-an 8-byte-per-map-cell overlay, including decayed values after patch recentering.
+The [CI workflow](.github/workflows/ci.yml) tests Humble, Jazzy, and Lyrical.
+The Docker targets default to Humble. To test Jazzy or Lyrical locally, use a
+separate checkout and pass `VI_ROS_DISTRO=jazzy` or `VI_ROS_DISTRO=lyrical` to
+both commands.
 
-Greedy following checks the circular footprint along one second of the selected
-motion against the latest scan hits projected at observation time. If it would hit an obstacle between
-VI cells, the follower tries the lowest-cost unblocked action, or stops if
-none is available. If a hit is already inside the footprint, an action that
-moves away from it is still allowed. The check uses scan hits directly and is
-independent of `scan_penalty` and `scan_quality_gate`. It does not change the
-global plan, and does not apply to DWA, MPPI, or QMDP.
+## Tests without ROS
 
-A changed observed traversal cost, raised or lowered, is repaired by the same
-Bellman sweeps as any other change: local refinement first, then the global worker.
-Policies are never discarded, so the controller keeps following the current field
-while it is repaired; the scan collision check above guards the motion meanwhile.
+```bash
+nix-shell
+make test-host
+make rs-test
+```
 
-Run `scripts/ros2_test.sh` in the existing ROS2 environment to build the release
-planner through colcon and run its core tests. Run vi_lib tests from outside the
-repository using `cargo test --manifest-path <repo>/vi_rs/Cargo.toml -p vi_lib`.
+`make test-host` checks the C reference and driver without an FPGA.
+`make rs-test` runs the Rust workspace tests and benchmark smoke test. If a ROS
+build has generated `.cargo/config.toml`, run the solver tests from outside the
+repository so Cargo does not load the ROS crate overrides:
+
+```bash
+cd /tmp
+cargo test --manifest-path /path/to/value_iteration3/vi_rs/Cargo.toml -p vi_lib
+```
+
+The Nix shell provides build tools and the Docker client. It does not install
+ROS 2, MATLAB, Vivado, or Vitis.
+
+## Differences from value_iteration3_cpp
+
+| | `value_iteration3_cpp` | `value_iteration3` |
+|---|---|---|
+| Map input | `GetMap` service, with occupancy or raw cost modes | Occupancy grid published on `/map` |
+| Robot pose | `map` → `base_link` TF | Pose topic by default; optional internal localization |
+| Goal input | `/goal_pose` | Nav2 planning and following actions; `/goal_pose` and navigation actions in standalone mode |
+| Action configuration | `action_list` in YAML | Parallel ROS parameter arrays with per-action costs |
+
+## License
+
+The [ROS package manifest](vi_rs/vi_planner/package.xml) lists `vi_planner` as
+Apache-2.0, maintained by nop (`noplab90@gmail.com`).
