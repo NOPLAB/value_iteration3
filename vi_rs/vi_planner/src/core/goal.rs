@@ -132,11 +132,10 @@ impl PlannerCore {
             let anchor = self.repair.is_some().then(from).flatten();
             pf.adopt(goal, anchor, cancel)
         });
-        if cancel.load(Ordering::Relaxed) {
-            return Err(PlanError::Cancelled);
-        }
-
         let cached = match adopted {
+            Some(c) if c.partial && cancel.load(Ordering::Relaxed) => {
+                return Err(PlanError::Cancelled);
+            }
             Some(c) => {
                 stats.adopted = true;
                 stats.partial = c.partial;

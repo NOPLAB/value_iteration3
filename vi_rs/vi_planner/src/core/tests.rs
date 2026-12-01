@@ -1820,6 +1820,21 @@ fn the_next_waypoint_is_adopted_without_solving_again() {
 }
 
 #[test]
+fn a_ready_dense_prefetch_is_adopted_even_when_cancelled() {
+    let previous = pose(0.5, 0.5, 0.0);
+    let goal = pose(1.0, 1.0, 0.0);
+    let pf = Prefetcher::spawn(build(32), cfg());
+    pf.set_waypoints(vec![previous, goal]);
+    let mut core = PlannerCore::new(build(32), cfg()).with_prefetch(pf.clone());
+    core.prepare_goal(previous, &AtomicBool::new(false)).expect("prepare previous goal");
+    pf.wait_until_ready();
+
+    let stats = core.prepare_goal(goal, &AtomicBool::new(true)).expect("adopt the ready field");
+
+    assert!(stats.adopted && core.is_cached_goal(goal));
+}
+
+#[test]
 fn compact_prefetch_hands_off_a_reachable_field_before_convergence() {
     let previous = pose(4.0, 4.0, 0.0);
     let goal = pose(1.0, 1.0, 0.0);

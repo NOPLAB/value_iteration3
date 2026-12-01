@@ -134,6 +134,18 @@ impl Prefetcher {
         st.want.or(st.solving)
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_until_ready(&self) {
+        let (st, _) = self
+            .0
+            .cv
+            .wait_timeout_while(lock(&self.0.state), Duration::from_secs(30), |st| {
+                st.ready.is_none() && (st.want.is_some() || st.solving.is_some())
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(st.ready.is_some(), "the prefetch worker did not deliver a field");
+    }
+
     /// `goal` の場を先読みから受け取る。
     ///
     /// - 用意できていれば場ごと返す (呼び出し側は solve を飛ばす)。
@@ -169,14 +181,6 @@ impl Prefetcher {
         let key = (goal.x, goal.y, yaw_to_goal_theta_deg(goal.yaw_rad));
         let mut st = lock(&self.0.state);
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                if st.handoff.is_some() {
-                    cancel_in_flight(&mut st);
-                    // 部分解を検証した起点は、この待ち手にだけ有効。
-                    st.ready = st.ready.take().filter(|c| !c.partial);
-                }
-                return None;
-            }
             if let Some(c) = st.ready.as_ref() {
                 if goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), key) {
                     st.handoff = None;
@@ -189,6 +193,13 @@ impl Prefetcher {
                 [st.solving, st.want].iter().flatten().any(|g| self.same_goal(*g, key));
             if !waiting_for_it {
                 cancel_in_flight(&mut st);
+                return None;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                if st.handoff.is_some() {
+                    // 部分解を検証する起点は、この待ち手にだけ有効。
+                    cancel_in_flight(&mut st);
+                }
                 return None;
             }
             st.handoff = from.map(|from| Handoff { goal, from });
@@ -280,11 +291,11 @@ fn worker(shared: Arc<Shared>, build: BuildParams, cfg: PlanConfig) {
         let solved = spare.prepare_goal_from(goal, &from, &cancel, &mut |_| {});
         let dt = t0.elapsed().as_secs_f64();
 
-        // 3. 結果を置く。ソルバの停止判定の直後に取り消された場も渡さない。
+        // 3. 結果を置く。起点の待ち手が取り消した部分解は渡さない。
         let mut st = lock(&shared.state);
         st.solving = None;
         st.cancel = None;
-        if cancel.load(Ordering::Relaxed) {
+        if solved.as_ref().is_ok_and(|s| s.partial) && cancel.load(Ordering::Relaxed) {
             spare.cached = None;
             shared.cv.notify_all();
             continue;
