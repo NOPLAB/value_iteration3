@@ -10,6 +10,9 @@ impl PlannerCore {
             b.goal_margin_radius, b.goal_margin_theta,
         );
         if let Some(costmap) = &b.static_costmap {
+            if costmap.has_no_entry() && self.cfg.sigma_margin_gain > 0.0 {
+                vi.set_obstacle_dist_from_map(&b.grid, (0, 0));
+            }
             for (index, column) in vi.base.states.chunks_exact_mut(b.theta_cell_num as usize).enumerate() {
                 let no_entry = costmap.no_entry(index);
                 let extra = costmap.extra(index);

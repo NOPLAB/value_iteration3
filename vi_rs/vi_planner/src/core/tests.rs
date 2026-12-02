@@ -1493,6 +1493,28 @@ fn administrative_exclusion_does_not_inflate_wall_costs() {
 }
 
 #[test]
+fn uncertainty_margin_expands_physical_walls_but_not_administrative_exclusions() {
+    for mut config in [cfg(), cfg_compact()] {
+        config.sigma_margin_gain = 1.0;
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 0.0, |x, y| if (x, y) == (14, 16) { 255 } else { 0 });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        core.inflate_by_sigma(0.15);
+        let local = core.local().expect("follow field");
+        let penalty = |ix| {
+            let (x, y, t) = pose_to_cell(&local.base, (f64::from(ix) + 0.5) * RES, 0.825, 0.0);
+            local.base.states[local.base.to_index(x, y, t) as usize].local_penalty
+        };
+        assert_eq!(penalty(10), 0);
+        assert_eq!(penalty(28), 10_000 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
 fn no_entry_strip_cannot_be_jumped_even_at_zero_multiplier() {
     for mut config in [cfg(), cfg_compact()] {
         config.scan_collision_radius = 0.01;
