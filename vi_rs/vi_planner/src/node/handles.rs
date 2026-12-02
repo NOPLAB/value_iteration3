@@ -3,7 +3,7 @@
 //! ここにあるものは**ゴールが変わっても作り直さない**。ゴールごとに変わるもの
 //! (cancel フラグ・進捗の宛先) はアクションサーバ側 ([`super::servers`]) が持つ。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vi_lib::bridge::PoseView;
@@ -14,6 +14,7 @@ use vi_planner::core::PlannerCore;
 use rclrs::*;
 
 use super::follow_loop::FollowTuning;
+use super::boundary_recovery::TimedScan;
 use super::msg::ros_grid_from;
 use super::pose::PoseSlot;
 
@@ -129,6 +130,7 @@ pub struct Handles {
     /// **核の Mutex とは別**: solve 中も scan から更新され続ける必要がある。
     pub localizer: Mutex<Loc>,
     pub scan_queue: Mutex<ScanQueue>,
+    pub recovery_scan: Mutex<Option<Arc<TimedScan>>>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
     /// 直接ゴールやスタンドアロンアクションの表示専用経路 (`plan`)。
@@ -202,6 +204,8 @@ impl Handles {
             latest_pose: &self.latest_pose,
             localizer: &self.localizer,
             scan_queue: &self.scan_queue,
+            recovery_scan: &self.recovery_scan,
+            clock: &self.est_clock,
             cmd_pub: &self.cmd_pub,
             plan_pub: if with_plan { self.plan_pub.as_ref() } else { None },
             viz: self.viz.as_ref(),
@@ -218,6 +222,8 @@ pub struct FollowCtx<'a> {
     pub latest_pose: &'a PoseSlot,
     pub localizer: &'a Mutex<Loc>,
     pub scan_queue: &'a Mutex<ScanQueue>,
+    pub recovery_scan: &'a Mutex<Option<Arc<TimedScan>>>,
+    pub clock: &'a Clock,
     pub cmd_pub: &'a Publisher<geometry_msgs::msg::Twist>,
     /// 表示専用の経路。None なら出さない (`follow_path` 構成では BT 側の
     /// `compute_path_to_pose` が出すので不要)。
