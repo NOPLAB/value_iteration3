@@ -1419,7 +1419,6 @@ fn add_cost_layer(build: &mut BuildParams, multiplier: f64, pixel: impl Fn(i32, 
     }
     let layer = vi_lib::static_costmap::StaticCostmap::new(&build.grid, cells, 1, multiplier)
         .expect("valid test costmap");
-    layer.add_exclusions(&mut build.grid);
     build.static_costmap = Some(Arc::new(layer));
 }
 
@@ -1461,6 +1460,35 @@ fn soft_cost_preserves_the_only_passage_and_its_cost_in_local_patches() {
         let state = &local.base.states[local.base.to_index(x, y, t) as usize];
         assert!(state.free);
         assert_eq!(state.penalty, 11 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
+fn administrative_exclusion_does_not_inflate_wall_costs() {
+    for config in [cfg(), cfg_compact()] {
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 2.0, |x, y| match (x, y) {
+            (14, 16) => 255,
+            (15, 16) => 5,
+            _ => 0,
+        });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        let local = core.local().expect("follow field");
+        let cell = |ix, iy| {
+            let x = (f64::from(ix) + 0.5) * RES;
+            let y = (f64::from(iy) + 0.5) * RES;
+            let (x, y, t) = pose_to_cell(&local.base, x, y, 0.0);
+            let state = &local.base.states[local.base.to_index(x, y, t) as usize];
+            (state.free, state.penalty / vi_lib::params::PROB_BASE)
+        };
+        assert!(!cell(14, 16).0);
+        assert_eq!(cell(13, 16), (true, 1));
+        assert_eq!(cell(15, 16), (true, 11));
+        assert_eq!(cell(23, 16), (true, 10_001));
     }
 }
 

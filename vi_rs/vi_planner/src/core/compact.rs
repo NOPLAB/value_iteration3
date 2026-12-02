@@ -470,8 +470,11 @@ pub(super) fn hydrate_states(
             };
             let orig0 = if inside { Some(f.orig(gx, gy, 0)) } else { None };
             let pen = overlay.map(|o| o.get(gx, gy)).unwrap_or(0);
-            let static_penalty = proto.penalty + if proto.free {
-                build.static_penalty((gy * gnx + gx) as usize)
+            let cell = (gy * gnx + gx) as usize;
+            let free = proto.free
+                && !build.static_costmap.as_ref().is_some_and(|layer| layer.no_entry(cell));
+            let static_penalty = proto.penalty + if free {
+                build.static_penalty(cell)
             } else {
                 0
             };
@@ -485,7 +488,7 @@ pub(super) fn hydrate_states(
                 s.ix = px;
                 s.iy = py;
                 s.it = it;
-                s.free = proto.free;
+                s.free = free;
                 s.penalty = static_penalty;
                 s.local_penalty = pen;
                 s.total_cost = v;

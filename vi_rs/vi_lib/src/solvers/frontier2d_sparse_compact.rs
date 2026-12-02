@@ -172,7 +172,8 @@ impl<'a> MapSource<'a> {
             for x in 0..nx {
                 let s = State::from_occupancy(x, y, 0, map, margin, safety_radius_penalty, nx);
                 let i = (y * nx + x) as usize;
-                if s.free {
+                let free = s.free && !costs.is_some_and(|layer| layer.no_entry(i));
+                if free {
                     free_bits[i >> 6] |= 1u64 << (i & 63);
                 }
                 // local_penalty = 0。distinct 値は構造上ごく少数なので線形探索で十分。
@@ -188,7 +189,7 @@ impl<'a> MapSource<'a> {
                         (pen_table.len() - 1) as u8
                     }
                 };
-                let extra = if s.free { costs.map_or(0, |layer| layer.extra(i)) } else { 0 };
+                let extra = if free { costs.map_or(0, |layer| layer.extra(i)) } else { 0 };
                 max_pen = max_pen.max(s.penalty + extra);
             }
         }

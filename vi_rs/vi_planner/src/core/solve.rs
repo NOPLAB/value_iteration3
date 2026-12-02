@@ -11,9 +11,14 @@ impl PlannerCore {
         );
         if let Some(costmap) = &b.static_costmap {
             for (index, column) in vi.base.states.chunks_exact_mut(b.theta_cell_num as usize).enumerate() {
+                let no_entry = costmap.no_entry(index);
                 let extra = costmap.extra(index);
                 for state in column.iter_mut().filter(|state| state.free) {
-                    state.penalty += extra;
+                    if no_entry {
+                        state.free = false;
+                    } else {
+                        state.penalty += extra;
+                    }
                 }
             }
         }

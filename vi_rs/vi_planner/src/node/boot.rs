@@ -129,7 +129,7 @@ pub fn build_core(
     // 広域地図では map_scale がそのままメモリを決める。compact ソルバなら確定出力
     // 12 B/state を sink (mmap) に逃がし、追従はロボット近傍のパッチだけを密に起こす。
     let binary_grid = occupancy_view_to_vi_grid(&grid_view, params.unknown_as_obstacle);
-    let mut vi_grid = match params.downsample_policy.as_str() {
+    let vi_grid = match params.downsample_policy.as_str() {
         "optimistic" => downsample_occupancy_optimistic(&binary_grid, params.map_scale as i32),
         "conservative" => downsample_occupancy(&binary_grid, params.map_scale as i32),
         other => {
@@ -356,9 +356,6 @@ pub fn build_core(
     let start_tolerance_cells = (START_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
     let action_tolerance_cells = (ACTION_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
 
-    if let Some(layer) = &static_costmap {
-        layer.add_exclusions(&mut vi_grid);
-    }
     let build = BuildParams {
         grid: vi_grid,
         static_costmap,

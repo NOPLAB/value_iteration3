@@ -74,15 +74,6 @@ impl StaticCostmap {
         })
     }
 
-    pub fn add_exclusions(&self, grid: &mut OccupancyGrid) {
-        assert_eq!(grid.data.len(), self.pixels.len());
-        for (cell, &pixel) in grid.data.iter_mut().zip(&self.pixels) {
-            if pixel == NO_ENTRY {
-                *cell = 100;
-            }
-        }
-    }
-
     #[inline]
     pub fn extra(&self, index: usize) -> u64 {
         self.extra
@@ -120,9 +111,8 @@ mod tests {
         let costs = StaticCostmap::new(&grid, pixels.clone(), 2, 2.0).unwrap();
         assert_eq!(costs.extra(0), 10 * PROB_BASE);
         let costs_off = StaticCostmap::new(&grid, pixels, 2, 0.0).unwrap();
-        let mut coarse = crate::bridge::downsample_occupancy(&grid, 2);
-        costs_off.add_exclusions(&mut coarse);
-        assert_eq!(coarse.data, [0, 100]);
+        assert!(!costs_off.no_entry(0));
+        assert!(costs_off.no_entry(1));
         assert_eq!(costs_off.extra(0), 0);
     }
 }
