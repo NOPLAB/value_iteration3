@@ -1,4 +1,4 @@
-//! One immutable, grid-aligned cost layer per planner process.
+//! Decode the selected standalone costmap into occupancy and traversal costs.
 
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
@@ -8,6 +8,7 @@ use geometry_msgs::msg::Pose;
 use nav_msgs::msg::OccupancyGrid;
 use rclrs::*;
 use vi_costmap_msgs::msg::Costmap;
+use vi_lib::static_costmap::NO_ENTRY;
 
 use super::params::Params;
 
@@ -15,12 +16,8 @@ pub fn load(
     node: &Node,
     executor: &mut Executor,
     params: &Params,
-    map: &OccupancyGrid,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<(OccupancyGrid, Vec<u8>)> {
     let topic = params.costmap_topic.as_str();
-    if topic.is_empty() {
-        return Ok(None);
-    }
     if !params.costmap_multiplier.is_finite() || params.costmap_multiplier < 0.0 {
         bail!("costmap_multiplier must be finite and nonnegative");
     }
@@ -29,12 +26,6 @@ pub fn load(
     }
     if params.dwa_lethal_penalty > 0.0 {
         bail!("costmap_topic requires dwa_lethal_penalty=0 so soft costs remain passable");
-    }
-    if map.header.frame_id != params.global_frame {
-        bail!(
-            "costmap_topic requires /map to be in global_frame {:?}",
-            params.global_frame
-        );
     }
 
     let (tx, rx) = sync_channel(1);
@@ -53,8 +44,7 @@ pub fn load(
     let started = Instant::now();
     loop {
         if let Ok(costs) = rx.try_recv() {
-            validate(map, &costs)?;
-            return Ok(Some(costs.data));
+            return decode(costs);
         }
         if started.elapsed() >= Duration::from_secs(wait) {
             bail!("costmap {topic:?} not received within {wait} seconds");
@@ -63,30 +53,30 @@ pub fn load(
     }
 }
 
-fn validate(map: &OccupancyGrid, costs: &Costmap) -> Result<()> {
-    let (m, c) = (&map.info, &costs.info);
-    if map.header.frame_id.is_empty()
-        || map.header.frame_id != costs.header.frame_id
-        || m.width == 0
-        || m.height == 0
-        || m.width != c.width
-        || m.height != c.height
-        || !m.resolution.is_finite()
-        || m.resolution <= 0.0
-        || m.resolution.to_bits() != c.resolution.to_bits()
-        || !axis_aligned(&m.origin)
+fn decode(costs: Costmap) -> Result<(OccupancyGrid, Vec<u8>)> {
+    let c = &costs.info;
+    if c.width == 0
+        || c.height == 0
+        || c.width > i32::MAX as u32
+        || c.height > i32::MAX as u32
+        || !c.resolution.is_finite()
+        || c.resolution <= 0.0
         || !axis_aligned(&c.origin)
-        || (m.origin.position.x - c.origin.position.x).abs() > 1e-9
-        || (m.origin.position.y - c.origin.position.y).abs() > 1e-9
-        || (m.origin.position.z - c.origin.position.z).abs() > 1e-9
     {
-        bail!("costmap must match /map frame, axis-aligned origin, resolution and dimensions");
+        bail!("costmap requires an axis-aligned origin, positive resolution and dimensions");
     }
-    let cells = usize::try_from(u64::from(m.width) * u64::from(m.height))?;
-    if map.data.len() != cells || costs.data.len() != cells {
-        bail!("costmap and /map must each contain {cells} cells");
+    let cells = usize::try_from(u64::from(c.width) * u64::from(c.height))?;
+    if costs.data.len() != cells {
+        bail!("costmap must contain {cells} cells");
     }
-    Ok(())
+    let grid = OccupancyGrid {
+        header: costs.header,
+        info: costs.info,
+        // The localizer and wall margins use occupancy; keep 255 in the cost
+        // bytes too so optimistic downsampling cannot open a blocked cell.
+        data: costs.data.iter().map(|&v| if v == NO_ENTRY { 100 } else { 0 }).collect(),
+    };
+    Ok((grid, costs.data))
 }
 
 fn axis_aligned(pose: &Pose) -> bool {

@@ -22,7 +22,7 @@
 //!   1. `Context::default_from_env` + basic executor + node 作成
 //!   2. パラメータ宣言・検証 (行動集合と θ 数は起動パラメータがそのまま効く)
 //!   3. `VI_THREADS` 設定 (vi_threads > 0 のとき)
-//!   4. /map 受信 (transient_local, 初回メッセージまでブロック)
+//!   4. 選択した地図を受信 (transient_local, 初回メッセージまでブロック)
 //!   5. PlannerCore 構築 (静的地図前提) + 先読みワーカー (`waypoint_prefetch`)
 //!   6. pose / scan / waypoints 購読 + cmd_vel パブリッシャ + action サーバ配線
 //!      (常に 2 つ、`standalone` ならさらに 2 つ)
@@ -59,7 +59,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as ACtx, Result};
+use anyhow::{bail, Context as ACtx, Result};
 
 use vi_lib::bridge::PoseView;
 
@@ -90,9 +90,24 @@ fn main() -> Result<()> {
         std::env::set_var("VI_THREADS", params.vi_threads.to_string());
     }
 
-    // 4. Wait for /map.
-    let map_msg = node::boot::wait_for_map(&node, &mut executor, params.map_wait_sec)
-        .context("waiting for /map")?;
+    // 4. Subscribe only to the selected map source.
+    let (map_msg, costs) = if params.costmap_topic.is_empty() {
+        (
+            node::boot::wait_for_map(&node, &mut executor, params.map_wait_sec)
+                .context("waiting for map")?,
+            None,
+        )
+    } else {
+        let (grid, costs) = node::costmap::load(&node, &mut executor, &params)?;
+        (grid, Some(costs))
+    };
+    if map_msg.header.frame_id.is_empty() || map_msg.header.frame_id != params.global_frame {
+        bail!(
+            "selected map must be in global_frame {:?}, got {:?}",
+            params.global_frame,
+            map_msg.header.frame_id,
+        );
+    }
     eprintln!(
         "vi_planner: got map {}x{} @{}m",
         map_msg.info.width, map_msg.info.height, map_msg.info.resolution
@@ -100,7 +115,6 @@ fn main() -> Result<()> {
 
     // 5. PlannerCore (広域・狭域が共有する唯一の価値関数) + 自己位置推定 +
     //    先読みワーカー。メモリ見積もりと「起動を止める」判断は build_core の中。
-    let costs = node::costmap::load(&node, &mut executor, &params, &map_msg)?;
     let mask = if params.boundary_recovery_enabled()
         && !params.boundary_recovery_mask_topic.is_empty()
     {
