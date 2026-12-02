@@ -93,6 +93,7 @@ pub struct Params {
     /// 半軸の変化率上限 [m/s]。
     pub local_shape_slew_per_sec: f64,
     pub follow: bool,
+    pub subscribe_goal_pose: bool,
     pub scan_topic: String,
     pub control_frequency: f64,
     /// 狭域 worker の CPU スレッド換算配分 (CPU 秒 / 実時間秒)。
@@ -283,6 +284,7 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // 組む構成 — 立てると follow_path のサーバが 2 つになるため。false のとき
         // このノードは compute_path_to_pose 専用になる。
         follow: p!("follow", bool, true),
+        subscribe_goal_pose: p!("subscribe_goal_pose", bool, true),
         scan_topic: p!("scan_topic", Arc<str>, "scan".into()).to_string(),
         control_frequency: p!("control_frequency", f64, 10.0),
         local_cpu_share: vi_planner::cpu::LocalCpuShare::new(p!("local_cpu_share", f64, 0.6))

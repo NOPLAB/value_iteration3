@@ -39,11 +39,11 @@ source /ros2_rust_ws/install/local_setup.bash
 source /workspace/vi_ros2_ws/install/local_setup.bash
 ```
 
-**Without Nav2:** run the node in standalone mode. Make sure the map, pose, scan,
-and base topics are reachable from the container.
+**Without Nav2:** run the node directly. Make sure the map, pose, scan, and base
+topics are reachable from the container.
 
 ```bash
-ros2 run vi_planner vi_planner --ros-args -p standalone:=true
+ros2 run vi_planner vi_planner
 ```
 
 From another shell in the same ROS graph, send a goal in the `map` frame.
@@ -55,7 +55,9 @@ ros2 topic pub --once /goal_pose geometry_msgs/msg/PoseStamped \
 ```
 
 The first goal can take time to solve on a large map. The follower stops while
-waiting for a pose or usable action, and at the goal.
+waiting for a pose or usable action, and at the goal. Add
+`--ros-args -p standalone:=true` if you also need the `navigate_to_pose` and
+`follow_waypoints` action servers.
 
 **With Nav2:** install Nav2 in the ROS environment and use the supplied
 [navigation launch file](vi_rs/vi_planner/launch/navigation_launch.py) in place
@@ -70,18 +72,20 @@ ros2 launch /workspace/vi_rs/vi_planner/launch/navigation_launch.py \
 
 The default `local_planner:=vi` replaces both Nav2's planner and controller
 servers. With `local_planner:=nav2`, `vi_planner` serves only global planning
-and Nav2 handles path following. Do not start a second server for the same action.
+and Nav2 handles path following. This launch leaves `/goal_pose` to Nav2's
+`bt_navigator`. If you wire up `bt_navigator` yourself, set
+`subscribe_goal_pose: false` on `vi_planner` to avoid handling a goal twice.
 
 ## Topics and actions
 
-Names shown are for a standalone node without a namespace.
+Names shown are for a node without a namespace.
 
 | Name | Type | Role |
 |---|---|---|
 | `/map` | `nav_msgs/msg/OccupancyGrid` | Map read at startup |
 | `/mcl_pose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | Robot pose in the map frame |
 | `/scan` | `sensor_msgs/msg/LaserScan` | Local obstacle observations, best-effort QoS |
-| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | Goal position and yaw in standalone mode |
+| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | Direct goal input when `follow` and `subscribe_goal_pose` are both true |
 | `/cmd_vel` | `geometry_msgs/msg/Twist` | Motion or stop command, 10 Hz by default while following |
 | `/value_function` | `nav_msgs/msg/OccupancyGrid` | Value field visualization |
 | `/viola_pose` | `geometry_msgs/msg/PoseStamped` | Pose estimate published by the node |
@@ -139,7 +143,8 @@ file's `params_file` argument.
 | `control_frequency` | `10.0` | Follow loop frequency in Hz |
 | `follow_controller` | `greedy` | Local controller: `greedy`, `dwa`, or `mppi` |
 | `local_cpu_share` / `global_cpu_share` | `0.6` / `0.2` | CPU budgets in units of one thread; the global worker is single-threaded |
-| `standalone` | `false` | Enable goal pose, navigation, and waypoint inputs without Nav2 |
+| `subscribe_goal_pose` | `true` | Accept direct goal poses when `follow: true`, regardless of `standalone` |
+| `standalone` | `false` | Enable the `navigate_to_pose` and `follow_waypoints` actions |
 
 Use `map_penalty_radius` and `map_penalty` in place of `safety_radius` and
 `safety_radius_penalty` from older configurations. The old names have no aliases.
@@ -210,7 +215,7 @@ ROS 2, MATLAB, Vivado, or Vitis.
 |---|---|---|
 | Map input | `GetMap` service, with occupancy or raw cost modes | Occupancy grid published on `/map` |
 | Robot pose | `map` → `base_link` TF | Pose topic by default; optional internal localization |
-| Goal input | `/goal_pose` | Nav2 planning and following actions; `/goal_pose` and navigation actions in standalone mode |
+| Goal input | `/goal_pose` | `/goal_pose` and Nav2 planning and following actions; additional navigation actions in standalone mode |
 | Action configuration | `action_list` in YAML | Parallel ROS parameter arrays with per-action costs |
 
 ## License

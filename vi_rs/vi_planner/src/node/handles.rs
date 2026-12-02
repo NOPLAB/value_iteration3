@@ -131,7 +131,7 @@ pub struct Handles {
     pub scan_queue: Mutex<ScanQueue>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
-    /// 表示専用の経路 (`plan`)。standalone のときだけ Some。
+    /// 直接ゴールやスタンドアロンアクションの表示専用経路 (`plan`)。
     pub plan_pub: Option<PlanPub>,
     /// 推定姿勢の表示用出力 (`viola_pose`)。シードとスキャン補正のたびに出す。
     pub est_pub: Publisher<geometry_msgs::msg::PoseStamped>,

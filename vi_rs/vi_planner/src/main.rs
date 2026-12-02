@@ -83,6 +83,7 @@ fn main() -> Result<()> {
     // 2. Parameters + validation.
     let params = read_params(&node).context("reading parameters")?;
     let solver = validate(&params).context("validating parameters")?;
+    let subscribe_goal_pose = params.follow && params.subscribe_goal_pose;
 
     // 3. sparse 系ソルバのスレッド数 (n_threads() が VI_THREADS を読む)。
     if params.vi_threads > 0 {
@@ -104,11 +105,8 @@ fn main() -> Result<()> {
 
     // 6. 共有ハンドル束 (核・姿勢・スキャン・cmd_vel・可視化・表示用経路)。
     //    cmd_vel は Nav2 構成では launch 側で cmd_vel_nav にリマップし
-    //    velocity_smoother を経由させる。可視化は価値関数が 1 本なので
-    //    value_function も 1 本。plan はスタンドアロンのみ — あちらでは
-    //    `compute_path_to_pose` を誰も呼ばないので、表示用の経路は追従側が
-    //    出さないと画面に 1 本も出ない (Nav2 構成では compute_path_to_pose の
-    //    成功が出すトピックなので立てない)。
+    //    velocity_smoother を経由させる。直接指定されたゴールの表示用経路は
+    //    compute_path_to_pose を経由しないので、追従側から plan に出す。
     let handles = Arc::new(Handles {
         core: Mutex::new(core),
         latest_pose: PoseSlot::new(
@@ -152,8 +150,7 @@ fn main() -> Result<()> {
         } else {
             None
         },
-        plan_pub: params
-            .standalone
+        plan_pub: (params.standalone || subscribe_goal_pose)
             .then(|| -> Result<PlanPub> {
                 Ok(PlanPub {
                     path_pub: node
@@ -325,14 +322,15 @@ fn main() -> Result<()> {
     };
 
     // 6e. アクションサーバ。compute_path_to_pose は常に、follow_path は
-    //     `follow: true` のとき、残り 2 つと /goal_pose 購読は standalone のとき。
+    //     `follow: true` のとき、残り 2 つは standalone のときだけ。
     let _plan_server = servers::plan_server(&node, &wiring)?;
     let _follow_server =
         params.follow.then(|| servers::follow_path_server(&node, &wiring)).transpose()?;
     let _nav_to_pose_server =
         params.standalone.then(|| servers::nav_to_pose_server(&node, &wiring)).transpose()?;
-    let _goal_pose_sub =
-        params.standalone.then(|| servers::goal_pose_sub(&node, &wiring)).transpose()?;
+    let _goal_pose_sub = subscribe_goal_pose
+        .then(|| servers::goal_pose_sub(&node, &wiring))
+        .transpose()?;
     let _follow_waypoints_server = params
         .standalone
         .then(|| servers::follow_waypoints_server(&node, &wiring))

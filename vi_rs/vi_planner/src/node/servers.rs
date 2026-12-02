@@ -1,13 +1,13 @@
-//! アクションサーバの配線 — `compute_path_to_pose` / `follow_path` は常に、
-//! `navigate_to_pose` / `follow_waypoints` と `/goal_pose` 購読は `standalone`
-//! のときだけ。
+//! 目標の受付。`compute_path_to_pose` は常に、`follow_path` は `follow` が有効なとき。
+//! `navigate_to_pose` / `follow_waypoints` は `standalone` のときだけ。
+//! `/goal_pose` の直接購読には `follow` と `subscribe_goal_pose` が必要。
 //!
 //! どのサーバも中身は同じ形をしている: プリエンプト ([`preempt`]) → 受理 →
 //! **専用スレッドで本体** (solve も追従も数秒〜数十秒ブロックするので、rclrs の
 //! futures エグゼキュータの上では回せない) → oneshot で結果を受けて終端。
 //!
-//! 追従を回す 3 つ (`follow_path` / `navigate_to_pose` / `follow_waypoints`) は
-//! **cancel の席を共有する** — 同じ 1 台を走らせるので、どれが来ても前のものは
+//! 追従を回すアクションと `/goal_pose` は **cancel の席を共有する**。
+//! 同じ 1 台を走らせるので、どれが来ても前のものは
 //! 止まらなければならない。広域 (`compute_path_to_pose`) の席だけ別 (再計画で
 //! 追従が死んではいけないし、追従中でも再計画は受け付ける)。
 
@@ -326,12 +326,8 @@ pub fn nav_to_pose_server(
     )?)
 }
 
-/// `/goal_pose` 購読 (bt_navigator の goal_pose→NavigateToPose 変換の置き換え)。
-///
-/// RViz の「Nav2 Goal」も「2D Goal Pose」も PoseStamped をこのトピックへ出す
-/// だけで、アクションに変換するのは bt_navigator だった — standalone はそれも
-/// 置き換えているのでここで直接受ける。経路はアクションと同じ [`run_goal`]、
-/// 違いは feedback/result の宛先が無いことだけ (プリエンプトの席も同じ 1 つ)。
+/// `/goal_pose` から直接追従する。アクションと同じ [`run_goal`] と
+/// プリエンプト枠を使うが、feedback/result の宛先はない。
 pub fn goal_pose_sub(
     node: &Node,
     w: &Wiring,
