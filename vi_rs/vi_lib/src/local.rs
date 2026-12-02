@@ -536,6 +536,17 @@ impl ValueIteratorLocal {
         let d = dist_linf(nx, ny, |ix, iy| !states[(ix * nt + iy * nt * nx) as usize].free);
         self.obstacle_dist = d;
     }
+
+    /// Seed the sigma margin from physical occupancy, independently of any
+    /// administrative no-entry cells in the planning states. The patch may
+    /// extend outside the physical map, where cells remain blocked.
+    pub fn set_obstacle_dist_from_map(&mut self, map: &OccupancyGrid, origin: (i32, i32)) {
+        self.obstacle_dist = dist_linf(self.base.cell_num_x, self.base.cell_num_y, |ix, iy| {
+            let (x, y) = (origin.0 + ix, origin.1 + iy);
+            x < 0 || y < 0 || x >= map.width || y >= map.height
+                || map.data[(y * map.width + x) as usize] != 0
+        });
+    }
 }
 
 /// 障害物までの **L∞** 距離場 [セル] (`iy*nx+ix`)。チャンファー 2 パス、8 近傍。

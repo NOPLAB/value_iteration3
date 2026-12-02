@@ -121,7 +121,7 @@ pub fn run_follow(
     let FollowCtx { core, latest_pose, localizer, scan_queue, cmd_pub, plan_pub, viz, tuning } =
         *ctx;
     // ── 1. 価値関数の用意 (広域側が既に解いていれば何もしない) ──
-    {
+    let has_no_entry = {
         let mut core = core.lock().unwrap();
         // solve が要るときだけ止める。BT が同じ経路を再送するたびに 0 速度を
         // 挟むと 1Hz のリプラン周期で走行がぎくしゃくするので、キャッシュ
@@ -202,7 +202,8 @@ pub fn run_follow(
                 }
             }
         }
-    } // ここでロックを解放 — 以降は tick ごとに取り直す。
+        core.has_no_entry()
+    }; // ここでロックを解放 — 以降は tick ごとに取り直す。
 
     // ── 2. 制御ループ ──
     let _region = super::sweep::LocalRegion::claim(core);
@@ -340,7 +341,9 @@ pub fn run_follow(
                     }
                 };
             }
-            if !acted && tuning.lost_creep && lost_budget && !latest_pose.requires_fresh_stamp() {
+            if !acted && tuning.lost_creep && lost_budget && !latest_pose.requires_fresh_stamp()
+                && !has_no_entry
+            {
                 // スキャン反射の creep (`ctrl::lost_creep`) — 判別場が立たない間
                 // (単峰・targets なし・compact の GaveUp) も動き続ける。安全判定は
                 // 仮説地図でなくスキャンそのもの。相関観測ゲートは静止スキャンを
@@ -459,6 +462,12 @@ pub fn run_follow(
                 core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES))
             } else {
                 core.decide_tick(pose)
+            };
+            let decision = match decision {
+                Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {
+                    Decision::NoAction
+                }
+                safe => safe,
             };
             (decision, core.goal_distance(pose.x, pose.y), window_grid)
         };

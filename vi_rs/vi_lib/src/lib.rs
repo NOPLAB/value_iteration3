@@ -16,6 +16,7 @@ pub use action::Action;
 // 本家 SweepWorkerStatus は本家ソルバ機構ごと solvers::original へ移動した。
 pub use solvers::original::SweepWorkerStatus;
 pub mod state;
+pub mod static_costmap;
 
 pub use state::State;
 pub mod value_iterator;

@@ -18,6 +18,7 @@
   <depend>sensor_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>tf2_msgs</depend>
+  <depend>vi_costmap_msgs</depend>
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
@@ -25,6 +26,7 @@
   <export>
     <build_type>ament_cargo</build_type>
     <stamped_external_pose/>
+    <static_costmap/>
     <install>launch</install>
   </export>
 </package>

@@ -19,6 +19,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WS="$REPO_ROOT/vi_ros2_ws"
 mkdir -p "$WS/src"
 ln -sfn "$REPO_ROOT/vi_rs/vi_planner" "$WS/src/vi_planner"
+ln -sfn "$REPO_ROOT/vi_costmap_msgs" "$WS/src/vi_costmap_msgs"
 
 # Run colcon from $REPO_ROOT (not $WS) so the generated cargo config is found,
 # and use --merge-install so the linker finds the message packages' C libs:
@@ -43,7 +44,7 @@ cd "$REPO_ROOT"
 # a debug-profile VI solver is ~10-50x slower. `--cargo-args --release` is
 # placed BEFORE --cmake-args so the trailing "$@" still forwards to cmake-args.
 # --log-base は verb より前に置くグローバル引数 (colcon log を repo 直下に作らせない)
-colcon --log-base "$WS/log" build --merge-install --packages-select vi_planner \
+colcon --log-base "$WS/log" build --merge-install --packages-select vi_costmap_msgs vi_planner \
        --base-paths "$WS/src" \
        --build-base "$WS/build" \
        --install-base "$WS/install" \

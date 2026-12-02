@@ -35,6 +35,8 @@ pub struct Params {
     pub goal_margin_radius: f64,
     pub goal_margin_theta_deg: f64,
     pub map_wait_sec: i64,
+    pub costmap_topic: String,
+    pub costmap_multiplier: f64,
     pub action_list: Vec<Action>,
     pub unknown_as_obstacle: bool,
     /// プランナ内部で地図を何倍に粗くするか (1 = /map のまま)。
@@ -197,6 +199,8 @@ pub fn read_params(node: &Node) -> Result<Params> {
         goal_margin_radius: p!("goal_margin_radius", f64, 0.3),
         goal_margin_theta_deg: p!("goal_margin_theta", f64, 15.0),
         map_wait_sec: p!("map_wait_sec", i64, 30),
+        costmap_topic: p!("costmap_topic", Arc<str>, "".into()).to_string(),
+        costmap_multiplier: p!("costmap_multiplier", f64, 1.0),
         action_list,
         unknown_as_obstacle: p!("unknown_as_obstacle", bool, true),
         map_scale: p!("map_scale", i64, 1),

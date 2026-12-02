@@ -7,6 +7,7 @@ use super::*;
 #[derive(Clone)]
 pub struct BuildParams {
     pub grid: OccupancyGrid,
+    pub static_costmap: Option<Arc<vi_lib::static_costmap::StaticCostmap>>,
     pub actions: Vec<Action>,
     pub theta_cell_num: i32,
     pub map_penalty_radius: f64,
@@ -26,6 +27,12 @@ pub struct BuildParams {
     /// メモリとロックを握る時間が増える。16 は 0.25 m/cell (halo 2) で
     /// 20x20x60 = 1.9 MB・ハイドレート 288 KB あたり。
     pub repair_interior_cells: i32,
+}
+
+impl BuildParams {
+    pub(super) fn static_penalty(&self, index: usize) -> u64 {
+        self.static_costmap.as_ref().map_or(0, |costmap| costmap.extra(index))
+    }
 }
 
 /// アウトオブコア (compact) 経路の確定出力の置き場。`None` = RAM (`RamSink`)、

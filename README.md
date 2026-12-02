@@ -83,6 +83,7 @@ Names shown are for a node without a namespace.
 | Name | Type | Role |
 |---|---|---|
 | `/map` | `nav_msgs/msg/OccupancyGrid` | Map read at startup |
+| `/vi_costmap` | `vi_costmap_msgs/msg/Costmap` | Optional static cost layer read at startup when `costmap_topic` is set |
 | `/mcl_pose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | Robot pose in the map frame |
 | `/scan` | `sensor_msgs/msg/LaserScan` | Local obstacle observations, best-effort QoS |
 | `/goal_pose` | `geometry_msgs/msg/PoseStamped` | Direct goal input when `follow` and `subscribe_goal_pose` are both true |
@@ -123,6 +124,28 @@ the footprint. This check is independent of `scan_penalty` and
 `scan_quality_gate`. It does not change the global plan and does not apply to
 DWA, MPPI, or QMDP.
 
+### Optional static cost layer
+
+Set `costmap_topic: vi_costmap` and publish one `vi_costmap_msgs/msg/Costmap`
+with reliable, transient-local QoS. Use the same frame, axis-aligned origin,
+resolution and dimensions as `/map`; data is row-major from the map origin.
+The node waits for this layer before offering navigation actions. A missing
+or misaligned layer is a startup error. Restart to change the layer or multiplier.
+
+`0` adds no cost, `1`–`254` add `pixel × costmap_multiplier` in VI action-cost
+units, and `255` marks a no-entry cell even when the multiplier is zero. For
+example, `5 × 2.0` adds `10` to the cost of landing in that cell. No value
+opens an obstacle or an unknown cell that `/map` already blocks. This is
+not a Nav2 costmap and its byte values are not interchangeable.
+
+With `map_scale > 1`, each block keeps its largest cost-layer byte, including
+`255`. Published paths and motion commands check the swept footprint against
+the no-entry cells (`scan_collision_radius`; zero still checks the
+centreline). A laser observation cannot clear this layer. Leave
+`map_clear_from_scan` and `dwa_lethal_penalty` at their defaults when enabling
+the layer; scan clearing and the DWA numeric rejection threshold cannot be
+combined with this input.
+
 ## Parameters
 
 These are built-in defaults. See [the parameter definitions](vi_rs/vi_planner/src/node/params.rs)
@@ -137,6 +160,7 @@ file's `params_file` argument.
 | `theta_cell_num` | `60` | Number of heading bins |
 | `goal_margin_radius` / `goal_margin_theta` | `0.3` / `15.0` | Goal tolerances in metres and degrees |
 | `map_penalty_radius` / `map_penalty` | `0.2` / `10000` | Map obstacle cost band in metres and its penalty |
+| `costmap_topic` / `costmap_multiplier` | empty / `1.0` | Optional static cost layer topic and nonnegative scale for its soft costs |
 | `local_xy_range` | `1.0` | Local window half-width in metres |
 | `scan_penalty_radius` / `scan_penalty` | `0.1` / `10000` | Scan hit cost band in metres and its penalty; zero penalty disables hit cost injection |
 | `scan_collision_radius` | `0.2` | Footprint radius in metres for greedy following and global loop recovery; `0` disables the scan check, but recovery still checks the centreline against the planning grid |

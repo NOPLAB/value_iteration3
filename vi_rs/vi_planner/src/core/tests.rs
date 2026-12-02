@@ -22,6 +22,7 @@ fn actions() -> Vec<Action> {
 
 fn build(size: i32) -> BuildParams {
     BuildParams {
+        static_costmap: None,
         grid: OccupancyGrid {
             width: size,
             height: size,
@@ -1407,6 +1408,125 @@ fn corridor(size: i32, y_lo: i32, y_hi: i32) -> BuildParams {
         }
     }
     b
+}
+
+fn add_cost_layer(build: &mut BuildParams, multiplier: f64, pixel: impl Fn(i32, i32) -> u8) {
+    let mut cells = Vec::new();
+    for y in 0..build.grid.height {
+        for x in 0..build.grid.width {
+            cells.push(pixel(x, y));
+        }
+    }
+    let layer = vi_lib::static_costmap::StaticCostmap::new(&build.grid, cells, 1, multiplier)
+        .expect("valid test costmap");
+    build.static_costmap = Some(Arc::new(layer));
+}
+
+#[test]
+fn static_cost_changes_the_route_when_a_detour_is_cheaper() {
+    for config in [cfg(), cfg_compact()] {
+        for multiplier in [0.0, 2.0] {
+            let mut b = build(64);
+            add_cost_layer(&mut b, multiplier, |x, y| {
+                if (26..=37).contains(&x) && (16..=25).contains(&y) { 5 } else { 0 }
+            });
+            let mut core = PlannerCore::new(b, config.clone());
+            let (route, _) = core
+                .plan(pose(0.425, 1.025, 0.0), pose(2.675, 1.025, 0.0), &AtomicBool::new(false))
+                .expect("both routes are reachable");
+            let uses_shortcut = route.iter().any(|p| {
+                (1.35..1.85).contains(&p.x) && (0.85..1.25).contains(&p.y)
+            });
+            assert_eq!(uses_shortcut, multiplier == 0.0, "{:?}, {multiplier}", config.solver);
+        }
+    }
+}
+
+#[test]
+fn soft_cost_preserves_the_only_passage_and_its_cost_in_local_patches() {
+    for config in [cfg(), cfg_compact()] {
+        let mut b = corridor(48, 15, 25);
+        b.map_penalty = 0.0;
+        add_cost_layer(&mut b, 2.0, |x, _| if (17..=22).contains(&x) { 5 } else { 0 });
+        let start = pose(0.525, 1.025, 0.0);
+        let mut core = PlannerCore::new(b, config);
+        let (route, _) = core
+            .plan(start, pose(1.975, 1.025, 0.0), &AtomicBool::new(false))
+            .expect("the soft-cost strip is passable");
+        assert!(route.iter().any(|p| (0.9..1.1).contains(&p.x)));
+        core.set_window(start);
+        let local = core.local().expect("follow field");
+        let (x, y, t) = pose_to_cell(&local.base, 1.025, 1.025, 0.0);
+        let state = &local.base.states[local.base.to_index(x, y, t) as usize];
+        assert!(state.free);
+        assert_eq!(state.penalty, 11 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
+fn administrative_exclusion_does_not_inflate_wall_costs() {
+    for config in [cfg(), cfg_compact()] {
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 2.0, |x, y| match (x, y) {
+            (14, 16) => 255,
+            (15, 16) => 5,
+            _ => 0,
+        });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        let local = core.local().expect("follow field");
+        let cell = |ix, iy| {
+            let x = (f64::from(ix) + 0.5) * RES;
+            let y = (f64::from(iy) + 0.5) * RES;
+            let (x, y, t) = pose_to_cell(&local.base, x, y, 0.0);
+            let state = &local.base.states[local.base.to_index(x, y, t) as usize];
+            (state.free, state.penalty / vi_lib::params::PROB_BASE)
+        };
+        assert!(!cell(14, 16).0);
+        assert_eq!(cell(13, 16), (true, 1));
+        assert_eq!(cell(15, 16), (true, 11));
+        assert_eq!(cell(23, 16), (true, 10_001));
+    }
+}
+
+#[test]
+fn uncertainty_margin_expands_physical_walls_but_not_administrative_exclusions() {
+    for mut config in [cfg(), cfg_compact()] {
+        config.sigma_margin_gain = 1.0;
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 0.0, |x, y| if (x, y) == (14, 16) { 255 } else { 0 });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        core.inflate_by_sigma(0.15);
+        let local = core.local().expect("follow field");
+        let penalty = |ix| {
+            let (x, y, t) = pose_to_cell(&local.base, (f64::from(ix) + 0.5) * RES, 0.825, 0.0);
+            local.base.states[local.base.to_index(x, y, t) as usize].local_penalty
+        };
+        assert_eq!(penalty(10), 0);
+        assert_eq!(penalty(28), 10_000 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
+fn no_entry_strip_cannot_be_jumped_even_at_zero_multiplier() {
+    for mut config in [cfg(), cfg_compact()] {
+        config.scan_collision_radius = 0.01;
+        let mut b = corridor(48, 15, 25);
+        b.map_penalty = 0.0;
+        add_cost_layer(&mut b, 0.0, |x, _| if x == 19 { 255 } else { 0 });
+        let mut core = PlannerCore::new(b, config);
+        let start = pose(0.875, 1.025, 0.0);
+        assert!(core.permits_motion(start, 0.05, 0.0));
+        assert!(!core.permits_motion(start, 0.2, 0.0));
+        assert!(core.plan(start, pose(1.975, 1.025, 0.0), &AtomicBool::new(false)).is_err());
+    }
 }
 
 /// 全域伝播を不動点まで進める (掃きスレッドの呼び出し規約と同じ:

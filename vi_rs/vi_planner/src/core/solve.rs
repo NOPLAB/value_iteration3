@@ -2,6 +2,33 @@
 use super::*;
 
 impl PlannerCore {
+    fn dense_field(&self) -> ValueIteratorLocal {
+        let b = &self.build;
+        let mut vi = ValueIteratorLocal::new(b.actions.clone(), 1);
+        vi.set_map_with_occupancy_grid(
+            &b.grid, b.theta_cell_num, b.map_penalty_radius, b.map_penalty,
+            b.goal_margin_radius, b.goal_margin_theta,
+        );
+        if let Some(costmap) = &b.static_costmap {
+            if costmap.has_no_entry() && self.cfg.sigma_margin_gain > 0.0 {
+                vi.set_obstacle_dist_from_map(&b.grid, (0, 0));
+            }
+            for (index, column) in vi.base.states.chunks_exact_mut(b.theta_cell_num as usize).enumerate() {
+                let no_entry = costmap.no_entry(index);
+                let extra = costmap.extra(index);
+                for state in column.iter_mut().filter(|state| state.free) {
+                    if no_entry {
+                        state.free = false;
+                    } else {
+                        state.penalty += extra;
+                    }
+                }
+            }
+        }
+        vi.set_local_shape(b.local_shape);
+        vi
+    }
+
     /// 密経路: `ValueIterator::states` を確保し、[`solve_observed`] + [`SolveDirector`]
     /// で解く。cancel の観測・途中経過・早期走り出し (`from` があるとき) はすべて
     /// solve 内部の境界 (`solve_chunk` 反復ごと) で行われる — 旧実装のチャンク再入
@@ -20,16 +47,7 @@ impl PlannerCore {
         if cancel.load(Ordering::Relaxed) {
             return Err(PlanError::Cancelled);
         }
-        let mut vi = ValueIteratorLocal::new(self.build.actions.clone(), 1);
-        vi.set_map_with_occupancy_grid(
-            &self.build.grid,
-            self.build.theta_cell_num,
-            self.build.map_penalty_radius,
-            self.build.map_penalty,
-            self.build.goal_margin_radius,
-            self.build.goal_margin_theta,
-        );
-        vi.set_local_shape(self.build.local_shape);
+        let mut vi = self.dense_field();
         vi.base.set_goal(goal.x, goal.y, goal_t_deg);
 
         let mut director =
@@ -83,16 +101,7 @@ impl PlannerCore {
         self.dirty = false;
         self.sweep.clear();
 
-        let mut vi = ValueIteratorLocal::new(self.build.actions.clone(), 1);
-        vi.set_map_with_occupancy_grid(
-            &self.build.grid,
-            self.build.theta_cell_num,
-            self.build.map_penalty_radius,
-            self.build.map_penalty,
-            self.build.goal_margin_radius,
-            self.build.goal_margin_theta,
-        );
-        vi.set_local_shape(self.build.local_shape);
+        let mut vi = self.dense_field();
         // 半径はゴール margin と同じ、ただし最低 1 セルは確実にマークする。
         let radius = self.build.goal_margin_radius.max(vi.base.xy_resolution);
         vi.base.set_goal_region(targets, radius);
