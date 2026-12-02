@@ -100,7 +100,8 @@ fn main() -> Result<()> {
 
     // 5. PlannerCore (広域・狭域が共有する唯一の価値関数) + 自己位置推定 +
     //    先読みワーカー。メモリ見積もりと「起動を止める」判断は build_core の中。
-    let (core, localizer, prefetch) = node::boot::build_core(&params, solver, &map_msg)?;
+    let costs = node::costmap::load(&node, &mut executor, &params, &map_msg)?;
+    let (core, localizer, prefetch) = node::boot::build_core(&params, solver, &map_msg, costs)?;
     drop(map_msg);
 
     // 6. 共有ハンドル束 (核・姿勢・スキャン・cmd_vel・可視化・表示用経路)。

@@ -101,7 +101,10 @@ impl<'a> Search<'a> {
                 };
                 let (nx, ny, nt) = pose_to_cell_on(self.policy, next.x, next.y, next.yaw);
                 let value = self.policy.value_at(nx, ny, nt);
-                if value >= MAX_COST || !self.segment_free(pose, next) {
+                let view = PoseView { x: pose.x, y: pose.y, yaw_rad: pose.yaw };
+                if value >= MAX_COST || !self.segment_free(pose, next)
+                    || !self.core.permits_motion(view, action.delta_fw, action.delta_rot)
+                {
                     continue;
                 }
                 let next_cost = cost
@@ -171,9 +174,13 @@ impl<'a> Search<'a> {
         State::from_occupancy(x, y, 0, &build.grid, margin, build.map_penalty, build.grid.width)
             .penalty
             .saturating_sub(PROB_BASE)
+            .saturating_add(build.static_penalty((y * build.grid.width + x) as usize))
     }
 
     fn segment_free(&self, from: PathPose, to: PathPose) -> bool {
+        if !self.core.permits_segment(from, to) {
+            return false;
+        }
         let radius = self.core.cfg.scan_collision_radius.max(0.0);
         let grid = &self.core.build.grid;
         let res = grid.resolution;

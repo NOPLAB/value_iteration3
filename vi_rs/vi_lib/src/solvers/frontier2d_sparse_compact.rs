@@ -134,7 +134,7 @@ impl StateSource for SliceSource<'_> {
 /// 表現は可逆圧縮済み: free は 1 bit/セル、penalty は distinct 値表 + u8 索引（本家
 /// `from_occupancy` の式は {PROB_BASE, margin_penalty·PROB_BASE+PROB_BASE} の 2 値しか
 /// 生まない）。素朴な bool + u64 の 9 B/セルが約 1.13 B/セルになる。
-pub(crate) struct MapSource {
+pub(crate) struct MapSource<'a> {
     nx: i32,
     ny: i32,
     nt: i32,
@@ -144,12 +144,13 @@ pub(crate) struct MapSource {
     pen_code: Vec<u8>,
     /// penalty の distinct 値表（`pen_code` が索引）。
     pen_table: Vec<u64>,
+    costs: Option<&'a crate::static_costmap::StaticCostmap>,
     max_pen: u64,
     /// final セルの orig 索引集合（ゴール局所で小さい）。
     finals: HashSet<i64>,
 }
 
-impl MapSource {
+impl<'a> MapSource<'a> {
     /// マップ + 設定済み `vi`（geometry/goal、states は不要）から構築する。`safety_radius` /
     /// `safety_radius_penalty` は本家 penalty 式の引数（vi には保持されないので明示的に受ける）。
     pub(crate) fn build(
@@ -157,6 +158,7 @@ impl MapSource {
         vi: &ValueIterator,
         safety_radius: f64,
         safety_radius_penalty: f64,
+        costs: Option<&'a crate::static_costmap::StaticCostmap>,
     ) -> Self {
         let (nx, ny, nt) = (vi.cell_num_x, vi.cell_num_y, vi.cell_num_t);
         let margin = (safety_radius / vi.xy_resolution).ceil() as i32;
@@ -186,16 +188,15 @@ impl MapSource {
                         (pen_table.len() - 1) as u8
                     }
                 };
-                if s.penalty > max_pen {
-                    max_pen = s.penalty;
-                }
+                let extra = if s.free { costs.map_or(0, |layer| layer.extra(i)) } else { 0 };
+                max_pen = max_pen.max(s.penalty + extra);
             }
         }
         let finals = compute_finals(vi, |ix, iy| {
             let i = (iy * nx + ix) as usize;
             (free_bits[i >> 6] >> (i & 63)) & 1 == 1
         });
-        Self { nx, ny, nt, free_bits, pen_code, pen_table, max_pen, finals }
+        Self { nx, ny, nt, free_bits, pen_code, pen_table, costs, max_pen, finals }
     }
     #[inline]
     fn xy(&self, ix: i32, iy: i32) -> usize {
@@ -207,10 +208,14 @@ impl MapSource {
     }
 }
 
-impl StateSource for MapSource {
+impl StateSource for MapSource<'_> {
     #[inline]
     fn pen(&self, ix: i32, iy: i32) -> u64 {
-        self.pen_table[self.pen_code[self.xy(ix, iy)] as usize]
+        let index = self.xy(ix, iy);
+        let extra = self.costs.map_or(0, |layer| {
+            if self.free(ix, iy) { layer.extra(index) } else { 0 }
+        });
+        self.pen_table[usize::from(self.pen_code[index])] + extra
     }
     #[inline]
     fn free(&self, ix: i32, iy: i32) -> bool {
@@ -1206,6 +1211,7 @@ pub fn solve_compact_mapped_observed(
     actions: Vec<Action>,
     thread_num: i32,
     map: &OccupancyGrid,
+    costs: Option<&crate::static_costmap::StaticCostmap>,
     theta_cell_num: i32,
     safety_radius: f64,
     safety_radius_penalty: f64,
@@ -1228,7 +1234,7 @@ pub fn solve_compact_mapped_observed(
     vi.set_goal(goal_x, goal_y, goal_t);
     let g = Geom::build(&vi);
     let mt = displacement(&vi).2;
-    let src = MapSource::build(map, &vi, safety_radius, safety_radius_penalty);
+    let src = MapSource::build(map, &vi, safety_radius, safety_radius_penalty, costs);
     let obs_cancel = AtomicBool::new(false);
     let mut stats = {
         let mut stop = observer_stop(&vi, obs, &obs_cancel);
@@ -1279,6 +1285,7 @@ pub fn solve_compact_mapped(
         actions,
         thread_num,
         map,
+        None,
         theta_cell_num,
         safety_radius,
         safety_radius_penalty,
@@ -1320,7 +1327,7 @@ pub fn mapped_goal_cell_count(
     let mut vi = ValueIterator::new(actions, 1);
     vi.set_map_geometry_no_states(map, theta_cell_num, goal_margin_radius, goal_margin_theta);
     vi.set_goal(goal_x, goal_y, goal_t);
-    MapSource::build(map, &vi, safety_radius, safety_radius_penalty).finals.len()
+    MapSource::build(map, &vi, safety_radius, safety_radius_penalty, None).finals.len()
 }
 
 /// バンドスキャン本体（源 `src` 非依存）。`slice`/`mapped` 両入口が共有する。出力は `sink` に確定し、
@@ -1757,7 +1764,7 @@ mod tests {
         vi.set_goal(0.10, 0.10, 0);
 
         let slice = SliceSource::new(&vi.states, vi.cell_num_x, vi.cell_num_t);
-        let mapsrc = MapSource::build(&map, &vi, sr, srp);
+        let mapsrc = MapSource::build(&map, &vi, sr, srp, None);
         let (nx, ny, nt) = (vi.cell_num_x, vi.cell_num_y, vi.cell_num_t);
 
         for iy in 0..ny {

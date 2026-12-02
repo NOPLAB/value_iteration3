@@ -16,6 +16,7 @@ use vi_lib::bridge::{
     OccupancyGridView,
 };
 use vi_lib::solvers::U64Solver;
+use vi_lib::static_costmap::StaticCostmap;
 use vi_lib::value_iterator::goal_region_spreads;
 use vi_lib::{LocalShape, LocalShapeConfig};
 
@@ -114,6 +115,7 @@ pub fn build_core(
     params: &Params,
     solver: U64Solver,
     map_msg: &nav_msgs::msg::OccupancyGrid,
+    costs: Option<Vec<u8>>,
 ) -> Result<(PlannerCore, Loc, Option<Prefetcher>)> {
     let grid_view = OccupancyGridView {
         width: map_msg.info.width,
@@ -127,7 +129,7 @@ pub fn build_core(
     // 広域地図では map_scale がそのままメモリを決める。compact ソルバなら確定出力
     // 12 B/state を sink (mmap) に逃がし、追従はロボット近傍のパッチだけを密に起こす。
     let binary_grid = occupancy_view_to_vi_grid(&grid_view, params.unknown_as_obstacle);
-    let vi_grid = match params.downsample_policy.as_str() {
+    let mut vi_grid = match params.downsample_policy.as_str() {
         "optimistic" => downsample_occupancy_optimistic(&binary_grid, params.map_scale as i32),
         "conservative" => downsample_occupancy(&binary_grid, params.map_scale as i32),
         other => {
@@ -136,6 +138,10 @@ pub fn build_core(
             ))
         }
     };
+    let static_costmap = costs.map(|pixels| {
+        StaticCostmap::new(&binary_grid, pixels, params.map_scale as usize, params.costmap_multiplier)
+            .map(Arc::new)
+    }).transpose()?;
     // ゴール圏が 1 手の行き先の散らばりより小さいと、値がゴールから広がらず、solve は
     // 空の場で「収束」して機体はどこからも動けない。作業解像度と行動が決まったここで
     // 確かめ、黙って止まる代わりに理由と必要な半径を出して起動を止める。
@@ -350,8 +356,12 @@ pub fn build_core(
     let start_tolerance_cells = (START_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
     let action_tolerance_cells = (ACTION_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
 
+    if let Some(layer) = &static_costmap {
+        layer.add_exclusions(&mut vi_grid);
+    }
     let build = BuildParams {
         grid: vi_grid,
+        static_costmap,
         actions: params.action_list.clone(),
         theta_cell_num: params.theta_cell_num as i32,
         map_penalty_radius: params.map_penalty_radius,

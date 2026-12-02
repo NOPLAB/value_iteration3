@@ -228,7 +228,8 @@ impl PlannerCore {
         match decision {
             Decision::Goal => return decision,
             Decision::Action { fw, rot_deg, .. }
-                if !self.scan_collision.blocks(pose, fw, rot_deg, radius) =>
+                if self.permits_motion(pose, fw, rot_deg)
+                    && !self.scan_collision.blocks(pose, fw, rot_deg, radius) =>
             {
                 return decision;
             }
@@ -317,7 +318,9 @@ impl PlannerCore {
         action: &Action,
     ) -> Option<u64> {
         let radius = self.cfg.scan_collision_radius;
-        if self.scan_collision.blocks(pose, action.delta_fw, action.delta_rot, radius) {
+        if !self.permits_motion(pose, action.delta_fw, action.delta_rot)
+            || self.scan_collision.blocks(pose, action.delta_fw, action.delta_rot, radius)
+        {
             return None;
         }
         // Neither discard a candidate because the current policy was
@@ -351,6 +354,11 @@ impl PlannerCore {
             QmdpDecision::Goal => Decision::Goal,
             QmdpDecision::Action(ai) => {
                 let a = &local.base.actions[ai];
+                if hyps.iter().any(|&(pose, weight)| {
+                    weight > 0.0 && !self.permits_motion(pose, a.delta_fw, a.delta_rot)
+                }) {
+                    return Decision::NoAction;
+                }
                 Decision::Action { id: Some(a.id as usize), fw: a.delta_fw, rot_deg: a.delta_rot }
             }
             QmdpDecision::NoAction => Decision::NoAction,

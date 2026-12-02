@@ -84,6 +84,10 @@ impl PlannerCore {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<SolveStats, PlanError> {
+        let target = PathPose { x: goal.x, y: goal.y, yaw: goal.yaw_rad };
+        if !self.permits_segment(target, target) {
+            return Err(PlanError::NoGoalStates);
+        }
         let goal_t_deg = yaw_to_goal_theta_deg(goal.yaw_rad);
         let mut stats =
             SolveStats { solved_now: false, iters: 0, adopted: false, partial: false };
@@ -264,7 +268,13 @@ impl PlannerCore {
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
         }
-        if r.status == RolloutStatus::LoopDetected {
+        let enters_no_entry = self.has_no_entry() && {
+            let start = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
+            std::iter::once(start).chain(r.poses.iter().copied())
+                .zip(r.poses.iter().copied())
+                .any(|(from, to)| !self.permits_segment(from, to))
+        };
+        if r.status == RolloutStatus::LoopDetected || enters_no_entry {
             let pending = pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
                 collision.observe(&scan, pose);
@@ -273,6 +283,8 @@ impl PlannerCore {
             let collision = pending.as_ref().unwrap_or(&self.scan_collision);
             if let Some(poses) = self.recover_rollout(start, &r.poses, cancel, collision)? {
                 r = Rollout { poses, status: RolloutStatus::ReachedGoal };
+            } else if enters_no_entry {
+                return Err(PlanError::Rollout(RolloutStatus::NoAction));
             }
         }
         if !r.reached_goal() {

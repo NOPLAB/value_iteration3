@@ -470,6 +470,11 @@ pub(super) fn hydrate_states(
             };
             let orig0 = if inside { Some(f.orig(gx, gy, 0)) } else { None };
             let pen = overlay.map(|o| o.get(gx, gy)).unwrap_or(0);
+            let static_penalty = proto.penalty + if proto.free {
+                build.static_penalty((gy * gnx + gx) as usize)
+            } else {
+                0
+            };
             for it in 0..nt {
                 let (v, a) = match orig0 {
                     Some(o) => f.sink.read(o + it as usize),
@@ -481,7 +486,7 @@ pub(super) fn hydrate_states(
                 s.iy = py;
                 s.it = it;
                 s.free = proto.free;
-                s.penalty = proto.penalty;
+                s.penalty = static_penalty;
                 s.local_penalty = pen;
                 s.total_cost = v;
                 s.optimal_action = if a >= 0 { Some(a as usize) } else { None };
@@ -630,6 +635,7 @@ impl PlannerCore {
             self.build.actions.clone(),
             1,
             g,
+            self.build.static_costmap.as_deref(),
             nt,
             self.build.map_penalty_radius,
             self.build.map_penalty,

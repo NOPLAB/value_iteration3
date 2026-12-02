@@ -907,6 +907,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "068e763e8279de7ab94b6afebded2cb701678af094feb1c12ccb061b4783c1be"
 
 [[package]]
+name = "vi_costmap_msgs"
+version = "0.1.0"
+dependencies = [
+ "builtin_interfaces",
+ "geometry_msgs",
+ "nav_msgs",
+ "rosidl_runtime_rs",
+ "std_msgs",
+]
+
+[[package]]
 name = "vi_lib"
 version = "0.1.0"
 dependencies = [
@@ -926,6 +937,7 @@ dependencies = [
  "rclrs",
  "sensor_msgs",
  "tf2_msgs",
+ "vi_costmap_msgs",
  "vi_lib",
 ]
 

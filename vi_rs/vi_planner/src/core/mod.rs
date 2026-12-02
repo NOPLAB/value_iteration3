@@ -50,6 +50,7 @@ mod follow;
 mod global;
 mod prefetch;
 mod scan_collision;
+mod no_entry;
 mod value_grid;
 #[cfg(test)]
 mod tests;

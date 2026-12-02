@@ -13,6 +13,7 @@ RUN set -e; \
     apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       curl pkg-config libclang-dev libssl-dev python3-pip \
       "ros-${ROS_DISTRO}-nav2-msgs" \
+      "ros-${ROS_DISTRO}-rosidl-generator-rs" \
     && rm -rf /var/lib/apt/lists/*
 
 # Jazzy and Lyrical mark the system Python as externally managed. colcon uses
@@ -30,6 +31,10 @@ RUN cargo install --locked cargo-ament-build
 RUN prefix="/opt/ros/${ROS_DISTRO}"; \
     index="$prefix/share/ament_index/resource_index/rust_packages"; \
     mkdir -p "$index"; \
+    if [ "$ROS_DISTRO" = lyrical ]; then \
+      sed -i 's/^rosidl_runtime_rs = "0\.6"$/rosidl_runtime_rs = "0.7"/' \
+        "$prefix/share/rosidl_generator_rs/resource/Cargo.toml.em"; \
+    fi; \
     for manifest in "$prefix"/share/*/rust/Cargo.toml; do \
       if [ "$ROS_DISTRO" = lyrical ]; then \
         # The packaged bindings still request 0.6. Lyrical's C primitive

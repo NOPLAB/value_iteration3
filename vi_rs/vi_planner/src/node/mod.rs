@@ -12,6 +12,7 @@
 //! - [`boot`] — /map の待ち受けと、地図 + パラメータからの核の組み立て。
 
 pub mod boot;
+pub mod costmap;
 pub mod follow_loop;
 pub mod handles;
 pub mod msg;
