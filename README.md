@@ -129,9 +129,10 @@ DWA, MPPI, or QMDP.
 Set `costmap_topic: vi_costmap` and publish one `vi_costmap_msgs/msg/Costmap`
 with reliable, transient-local QoS. The planner subscribes only to that topic,
 not `/map`. With an empty `costmap_topic` (the default), it subscribes only to
-`/map`. The costmap supplies its own dimensions, resolution, and axis-aligned
-origin in `global_frame`; the data is row-major from that origin. A missing or
-invalid selected map stops startup. Restart to change the input or multiplier.
+`/map`. A missing selected map or a frame other than `global_frame` stops
+startup. The costmap supplies its own dimensions, resolution, and axis-aligned
+origin; the data is row-major from that origin. Invalid costmap geometry stops
+startup too. Restart to change the input or multiplier.
 
 `0` adds no cost, `1`–`254` add `pixel × costmap_multiplier` in VI action-cost
 units, and `255` marks a no-entry cell even when the multiplier is zero. For

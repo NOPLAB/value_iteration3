@@ -44,16 +44,18 @@ def check(node: Node, case: str) -> None:
     costs.header = grid.header
     costs.info = deepcopy(grid.info)
     costs.data = [255 if i < 32 else 5 for i in range(32 * 32)]
-    if case == "invalid":
+    if case == "invalid_occupancy":
+        grid.header.frame_id = "wrong_frame"
+    if case == "invalid_costmap":
         costs.header.frame_id = "wrong_frame"
 
-    if case in ("occupancy", "missing"):
+    if case in ("occupancy", "invalid_occupancy", "missing"):
         publisher = node.create_publisher(OccupancyGrid, f"/{namespace}/map", qos)
         publisher.publish(grid)
     else:
         publisher = node.create_publisher(Costmap, f"/{namespace}/vi_costmap", qos)
         publisher.publish(costs)
-    with start(namespace, use_costmap=case != "occupancy") as process:
+    with start(namespace, use_costmap=case not in ("occupancy", "invalid_occupancy")) as process:
         try:
             if case in ("occupancy", "costmap"):
                 deadline = time.monotonic() + 20.0
@@ -80,10 +82,10 @@ def check(node: Node, case: str) -> None:
                 print(f"PASS: {case} alone enables VIP planning", flush=True)
             else:
                 output, _ = process.communicate(timeout=20.0)
-                message = "global_frame" if case == "invalid" else "not received within"
+                message = "not received within" if case == "missing" else "global_frame"
                 assert process.returncode != 0 and message in output, output
                 assert not client.server_is_ready()
-                print(f"PASS: {case} selected costmap rejects VIP startup", flush=True)
+                print(f"PASS: {case} rejects VIP startup", flush=True)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -133,7 +135,7 @@ def main() -> None:
     rclpy.init()
     node = rclpy.create_node("vip_costmap_regression")
     try:
-        for case in ("costmap", "occupancy", "invalid", "missing"):
+        for case in ("costmap", "occupancy", "invalid_occupancy", "invalid_costmap", "missing"):
             check(node, case)
     finally:
         node.destroy_node()

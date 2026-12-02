@@ -59,7 +59,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as ACtx, Result};
+use anyhow::{bail, Context as ACtx, Result};
 
 use vi_lib::bridge::PoseView;
 
@@ -101,6 +101,13 @@ fn main() -> Result<()> {
         let (grid, costs) = node::costmap::load(&node, &mut executor, &params)?;
         (grid, Some(costs))
     };
+    if map_msg.header.frame_id.is_empty() || map_msg.header.frame_id != params.global_frame {
+        bail!(
+            "selected map must be in global_frame {:?}, got {:?}",
+            params.global_frame,
+            map_msg.header.frame_id,
+        );
+    }
     eprintln!(
         "vi_planner: got map {}x{} @{}m",
         map_msg.info.width, map_msg.info.height, map_msg.info.resolution

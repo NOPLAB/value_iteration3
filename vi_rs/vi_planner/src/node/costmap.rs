@@ -44,7 +44,7 @@ pub fn load(
     let started = Instant::now();
     loop {
         if let Ok(costs) = rx.try_recv() {
-            return decode(costs, &params.global_frame);
+            return decode(costs);
         }
         if started.elapsed() >= Duration::from_secs(wait) {
             bail!("costmap {topic:?} not received within {wait} seconds");
@@ -53,11 +53,8 @@ pub fn load(
     }
 }
 
-fn decode(costs: Costmap, frame: &str) -> Result<(OccupancyGrid, Vec<u8>)> {
+fn decode(costs: Costmap) -> Result<(OccupancyGrid, Vec<u8>)> {
     let c = &costs.info;
-    if costs.header.frame_id.is_empty() || costs.header.frame_id != frame {
-        bail!("costmap must be in global_frame {frame:?}");
-    }
     if c.width == 0
         || c.height == 0
         || c.width > i32::MAX as u32

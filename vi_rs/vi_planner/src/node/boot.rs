@@ -485,10 +485,8 @@ pub fn build_core(
     let mut core = PlannerCore::new(build, cfg);
     if params.boundary_recovery_enabled() {
         let origin = &map_msg.info.origin.orientation;
-        if map_msg.header.frame_id != params.global_frame.as_str()
-            || origin.x != 0.0 || origin.y != 0.0 || origin.z != 0.0 || origin.w.abs() != 1.0
-        {
-            return Err(anyhow!("boundary recovery requires an axis-aligned map in global_frame"));
+        if origin.x != 0.0 || origin.y != 0.0 || origin.z != 0.0 || origin.w.abs() != 1.0 {
+            return Err(anyhow!("boundary recovery requires an axis-aligned map"));
         }
         if let Some(mask) = recovery_mask {
             if mask.header.frame_id != map_msg.header.frame_id
