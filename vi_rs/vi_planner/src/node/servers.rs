@@ -1,13 +1,13 @@
-//! アクションサーバの配線 — `compute_path_to_pose` / `follow_path` は常に、
-//! `navigate_to_pose` / `follow_waypoints` と `/goal_pose` 購読は `standalone`
-//! のときだけ。
+//! 目標の受付。`compute_path_to_pose` は常に、`follow_path` は `follow` が有効なとき。
+//! `navigate_to_pose` / `follow_waypoints` は `standalone` のときだけ。
+//! `/goal_pose` の直接購読には `follow` と `subscribe_goal_pose` が必要。
 //!
 //! どのサーバも中身は同じ形をしている: プリエンプト ([`preempt`]) → 受理 →
 //! **専用スレッドで本体** (solve も追従も数秒〜数十秒ブロックするので、rclrs の
 //! futures エグゼキュータの上では回せない) → oneshot で結果を受けて終端。
 //!
-//! 追従を回す 3 つ (`follow_path` / `navigate_to_pose` / `follow_waypoints`) は
-//! **cancel の席を共有する** — 同じ 1 台を走らせるので、どれが来ても前のものは
+//! 追従を回すアクションと `/goal_pose` は **cancel の席を共有する**。
+//! 同じ 1 台を走らせるので、どれが来ても前のものは
 //! 止まらなければならない。広域 (`compute_path_to_pose`) の席だけ別 (再計画で
 //! 追従が死んではいけないし、追従中でも再計画は受け付ける)。
 
