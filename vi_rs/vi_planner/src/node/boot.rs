@@ -106,7 +106,8 @@ pub fn wait_for_grid(
         },
     )?;
 
-    let deadline = Instant::now() + Duration::from_secs(wait_sec as u64);
+    let wait_sec = u64::try_from(wait_sec)?;
+    let deadline = Instant::now() + Duration::from_secs(wait_sec);
     loop {
         if let Ok(msg) = rx.try_recv() {
             return Ok(msg);
@@ -496,7 +497,7 @@ pub fn build_core(
                 || mask.info.resolution != map_msg.info.resolution
                 || mask.info.origin != map_msg.info.origin
             {
-                return Err(anyhow!("boundary recovery mask geometry must match /map"));
+                return Err(anyhow!("boundary recovery mask geometry must match the selected map"));
             }
         }
         let mut physical = occupancy_view_to_vi_grid(&grid_view, true);
