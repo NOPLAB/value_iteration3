@@ -10,6 +10,7 @@
 //! [`run_settle`] が投げ直しの合間に**止まったまま場を更新する**待ち。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vi_lib::bridge::PoseView;
@@ -19,6 +20,7 @@ use vi_planner::core::{
     weighted_modes, Decision, PlanError,
 };
 
+use super::boundary_recovery::Attempt;
 use super::handles::FollowCtx;
 use super::msg::{poses_to_path, ros_grid_from, stop_cmd};
 
@@ -118,8 +120,9 @@ pub fn run_follow(
     cancel: &AtomicBool,
     report: &dyn Fn(&FollowProgress),
 ) -> Outcome {
-    let FollowCtx { core, latest_pose, localizer, scan_queue, cmd_pub, plan_pub, viz, tuning } =
-        *ctx;
+    let FollowCtx {
+        core, latest_pose, localizer, scan_queue, recovery_scan, clock, cmd_pub, plan_pub, viz, tuning,
+    } = *ctx;
     // ── 1. 価値関数の用意 (広域側が既に解いていれば何もしない) ──
     let has_no_entry = {
         let mut core = core.lock().unwrap();
@@ -214,12 +217,16 @@ pub fn run_follow(
     let mut reloc_ticks = 0u32;
     // creep の回頭コミット (前 tick の回頭成分 — lost_creep の doc 参照)。
     let mut creep_rot = 0.0f64;
+    let mut recovery = Attempt::default();
     loop {
         let tick_start = Instant::now();
         // cancel では止めない。BT は経路が更新されるたびに follow_path を送り直す
         // ので、ここで 0 速度を出すとリプランのたびに停止が挟まる。後続の追従が
         // そのまま指令を引き継ぎ、クライアントの cancel はサーバ側で止める。
         if cancel.load(Ordering::Relaxed) {
+            if recovery.active() {
+                stop_cmd(cmd_pub);
+            }
             return Outcome::Preempted;
         }
 
@@ -254,6 +261,14 @@ pub fn run_follow(
             }
         }
         let Some(pose) = pose else {
+            if recovery.active() {
+                recovery.interrupt();
+                stop_cmd(cmd_pub);
+                if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
+                    std::thread::sleep(rest);
+                }
+                continue;
+            }
             // ── ロスト (pose なし)。既定は安全停止で受動復帰 (adaptive の expansion
             // resetting / 全地図 belief の一様混合リセット) を待つ。active_reloc なら
             // 仮説を判別する地点の多目標場を解き、QMDP で走って復帰を早める
@@ -403,17 +418,19 @@ pub fn run_follow(
         // 走り続けることになる (velocity_smoother のタイムアウト任せにしない)。
         // worker は短い保持を繰り返すので、1 回の try_lock では数 tick 続けて外れ
         // 停止指令が挟まる。周期の半分までは取り直す。
-        let Some(mut core) = try_lock_until(core, tick_start + tuning.period / 2) else {
+        let period = recovery.period(tuning.period);
+        let Some(mut core) = try_lock_until(core, tick_start + period / 2) else {
             // 1〜2 tick 取れないのは同一ゴールのロールアウト待ち (BT の 1Hz
             // リプランはキャッシュヒットでも rollout + densify をロック内で回す)。
             // ここで毎回止めると、取り除いたはずの「1 秒ごとに 0 速度が挟まる」
             // 挙動が戻ってしまうので、直前の指令を保ったまま次の tick を待つ。
             // 連続で取れない = 本当に長い solve が走っているので、そのときだけ止める。
             busy_ticks += 1;
-            if busy_ticks >= BUSY_TICKS_BEFORE_STOP {
+            if recovery.active() || busy_ticks >= BUSY_TICKS_BEFORE_STOP {
                 stop_cmd(cmd_pub);
+                recovery.interrupt();
             }
-            if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
+            if let Some(rest) = recovery.period(tuning.period).checked_sub(tick_start.elapsed()) {
                 std::thread::sleep(rest);
             }
             continue;
@@ -426,7 +443,8 @@ pub fn run_follow(
         // 衝突判定に使うヒットは、キューに保持した各スキャンの観測姿勢で投影する。
         let scans = scan_queue.lock().unwrap().take_pending();
 
-        let (decision, dist, window_grid) = {
+        let scan_for_recovery = lock(recovery_scan).clone();
+        let (decision, escape, dist, window_grid) = {
             // 広域側が別ゴールを解いてキャッシュを差し替えていたら、その方策で
             // 走らせるわけにはいかない。既存のプリエンプトと同じ扱いで抜ける。
             if !core.is_cached_goal(goal) {
@@ -457,11 +475,17 @@ pub fn run_follow(
             // 集合は収束していても数千セルあるので、`hyps.len() >= 2` は常に真に
             // なり follow_controller が一度も動かない (tb3 デモで実測、
             // `mode_count` の doc 参照)。
-            let decision = if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
+            let (decision, escape) = if core.boundary_recovery_needed(pose) {
+                let scan = scan_for_recovery.as_ref().and_then(|s| s.get(clock));
+                (Decision::NoAction, recovery.next(&core, pose, scan))
+            } else if recovery.active() {
+                recovery = Attempt::default();
+                (Decision::NoAction, None)
+            } else if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
                 // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
-                core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES))
+                (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), None)
             } else {
-                core.decide_tick(pose)
+                (core.decide_tick(pose), None)
             };
             let decision = match decision {
                 Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {
@@ -469,7 +493,7 @@ pub fn run_follow(
                 }
                 safe => safe,
             };
-            (decision, core.goal_distance(pose.x, pose.y), window_grid)
+            (decision, escape, core.goal_distance(pose.x, pose.y), window_grid)
         };
         // ここで手放す。スコープ末尾まで持つと sleep の間もロックを握ったままに
         // なり、広域側の計画要求がほぼ通らなくなる。
@@ -485,16 +509,41 @@ pub fn run_follow(
         // ロックを握っていたので起こらなかった)。古いループの指令が新しい
         // ループの指令を上書きしないよう、publish の直前でもう一度観測する。
         if cancel.load(Ordering::Relaxed) {
+            if recovery.active() {
+                stop_cmd(cmd_pub);
+            }
             return Outcome::Preempted;
         }
 
         let mut speed = 0.0f32;
-        match decision {
-            Decision::Goal => {
+        match (escape, decision) {
+            (Some(drive), _) => {
+                let latest = lock(recovery_scan);
+                let unchanged = latest.as_ref().zip(scan_for_recovery.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b) && a.get(clock).is_some());
+                let pose_still_matches = latest_pose.get().is_some_and(|p| {
+                    let yaw = p.yaw_rad - pose.yaw_rad;
+                    (p.x - pose.x).hypot(p.y - pose.y) <= 0.025
+                        && yaw.sin().atan2(yaw.cos()).abs() <= 0.05
+                });
+                if unchanged && pose_still_matches {
+                    let mut tw = geometry_msgs::msg::Twist::default();
+                    tw.linear.x = drive.linear;
+                    tw.angular.z = drive.angular;
+                    let _ = cmd_pub.publish(tw);
+                    speed = drive.linear as f32;
+                } else {
+                    stop_cmd(cmd_pub);
+                    if !pose_still_matches || latest.as_ref().and_then(|s| s.get(clock)).is_none() {
+                        recovery.interrupt();
+                    }
+                }
+            }
+            (None, Decision::Goal) => {
                 stop_cmd(cmd_pub);
                 return Outcome::Reached;
             }
-            Decision::Action { fw, rot_deg, .. } => {
+            (None, Decision::Action { fw, rot_deg, .. }) => {
                 if latest_pose.requires_fresh_stamp() && latest_pose.get().is_none() {
                     stop_cmd(cmd_pub);
                     continue;
@@ -516,7 +565,7 @@ pub fn run_follow(
                 }
                 speed = fw as f32;
             }
-            Decision::NoAction => {
+            (None, Decision::NoAction) => {
                 // 方策が出るまで停止して待つ。スキャン注入と背景の精密化は続く。
                 stop_cmd(cmd_pub);
             }
@@ -524,7 +573,7 @@ pub fn run_follow(
 
         report(&FollowProgress { pose, distance_remaining: dist, speed });
 
-        if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
+        if let Some(rest) = recovery.period(tuning.period).checked_sub(tick_start.elapsed()) {
             std::thread::sleep(rest);
         }
     }

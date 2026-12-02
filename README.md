@@ -146,6 +146,43 @@ centreline). A laser observation cannot clear this layer. Leave
 the layer; scan clearing and the DWA numeric rejection threshold cannot be
 combined with this input.
 
+### Boundary recovery
+
+Set `boundary_recovery_radius_m` above zero to replace greedy neighbor borrowing
+when the current state has no policy. This is for external localization, with
+`external_pose_max_age_sec` and `scan_collision_radius` both above zero and
+`map_clear_from_scan` off. It does not change `/map`, `map_penalty`, the
+published path, or the route to the navigation goal.
+
+At startup, the planner caches a small escape field over the boundary band:
+high-cost map-margin cells and planning exclusions within the configured
+distance of free, unpenalized cells. The latter include downsampled exclusions
+only where the original map allows the motion. To mark other planning-only
+exclusions, publish an optional `nav_msgs/msg/OccupancyGrid` on
+`boundary_recovery_mask_topic` with reliable, transient-local QoS. It must
+match `/map` exactly. Use `100` only on known occupied cells independently
+verified to be physically clear and legal to use for escape; use `0` elsewhere.
+Do not tag walls, restricted areas, or unknown cells. Static cost-layer `255`
+is always no-entry, including when the mask marks the same cell. Restart to
+change the startup snapshot.
+
+The escape rank is `0` at an outlet, `1` one safe model action away, and so
+on. With a base of `10000` the ranks correspond to `10001`, `10002`, etc.;
+they are not costs added to the navigation field. Every possible landing
+cell must strictly lower rank, and the current goal must have a policy
+at the outlets. The cache does not need to be rebuilt when the goal changes.
+
+The robot first stops, then uses at most `0.10 m/s` and `0.35 rad/s` for
+escape. The escape loop targets a period no longer than 100 ms, even when
+normal following runs more slowly. Each command requires a fresh base-frame scan and clearance along
+its swept footprint. An unobserved direction cannot be used to extend the
+swept area. If a sensor filter hides a rear sector, set
+`boundary_recovery_blind_rear_deg` to its full width, even if the filter
+uses infinity for discarded returns. The planner stops on missing input,
+lost progress, or expiry of the 20-second attempt, and resumes the same
+goal when there is a normal policy at the reported pose. This is not a
+localizer and does not correct a bad pose estimate.
+
 ## Parameters
 
 These are built-in defaults. See [the parameter definitions](vi_rs/vi_planner/src/node/params.rs)
@@ -164,6 +201,10 @@ file's `params_file` argument.
 | `local_xy_range` | `1.0` | Local window half-width in metres |
 | `scan_penalty_radius` / `scan_penalty` | `0.1` / `10000` | Scan hit cost band in metres and its penalty; zero penalty disables hit cost injection |
 | `scan_collision_radius` | `0.2` | Footprint radius in metres for greedy following and global loop recovery; `0` disables the scan check, but recovery still checks the centreline against the planning grid |
+| `boundary_recovery_radius_m` | `0.0` | Cache the escape band up to this distance in metres (`0` disables, range `0`–`5`) |
+| `boundary_recovery_mask_topic` | empty | Optional startup permission mask for known planning-only exclusions |
+| `boundary_recovery_scan_frame` | `base_footprint` | Frame centered on the robot and aligned with its forward axis |
+| `boundary_recovery_blind_rear_deg` | `0.0` | Full width of the unobserved rear sector, in degrees |
 | `control_frequency` | `10.0` | Follow loop frequency in Hz |
 | `follow_controller` | `greedy` | Local controller: `greedy`, `dwa`, or `mppi` |
 | `local_cpu_share` / `global_cpu_share` | `0.6` / `0.2` | CPU budgets in units of one thread; the global worker is single-threaded |

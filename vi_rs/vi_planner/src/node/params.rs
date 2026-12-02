@@ -31,6 +31,10 @@ pub struct Params {
     /// Scan hit band radius [m], followed by its integer cost strength.
     pub scan_penalty_radius: f64,
     pub scan_collision_radius: f64,
+    pub boundary_recovery_radius_m: f64,
+    pub boundary_recovery_mask_topic: String,
+    pub boundary_recovery_scan_frame: String,
+    pub boundary_recovery_blind_rear_deg: f64,
     pub scan_penalty: i64,
     pub goal_margin_radius: f64,
     pub goal_margin_theta_deg: f64,
@@ -145,6 +149,12 @@ pub struct Params {
     pub cost_drawing_threshold: i64,
 }
 
+impl Params {
+    pub fn boundary_recovery_enabled(&self) -> bool {
+        self.follow && self.localizer == "external" && self.boundary_recovery_radius_m > 0.0
+    }
+}
+
 pub fn read_params(node: &Node) -> Result<Params> {
     macro_rules! p {
         ($name:literal, $ty:ty, $default:expr) => {
@@ -195,6 +205,13 @@ pub fn read_params(node: &Node) -> Result<Params> {
         map_penalty: p!("map_penalty", i64, 10_000),
         scan_penalty_radius: p!("scan_penalty_radius", f64, 0.1),
         scan_collision_radius: p!("scan_collision_radius", f64, 0.2),
+        boundary_recovery_radius_m: p!("boundary_recovery_radius_m", f64, 0.0),
+        boundary_recovery_mask_topic: p!("boundary_recovery_mask_topic", Arc<str>, "".into())
+            .to_string(),
+        boundary_recovery_scan_frame: p!(
+            "boundary_recovery_scan_frame", Arc<str>, "base_footprint".into()
+        ).to_string(),
+        boundary_recovery_blind_rear_deg: p!("boundary_recovery_blind_rear_deg", f64, 0.0),
         scan_penalty: p!("scan_penalty", i64, 10_000),
         goal_margin_radius: p!("goal_margin_radius", f64, 0.3),
         goal_margin_theta_deg: p!("goal_margin_theta", f64, 15.0),
@@ -437,6 +454,22 @@ fn parse_actions(
 pub fn validate(p: &Params) -> Result<U64Solver> {
     if !p.scan_collision_radius.is_finite() || p.scan_collision_radius < 0.0 {
         return Err(anyhow!("scan_collision_radius must be finite and nonnegative"));
+    }
+    let radius = p.boundary_recovery_radius_m;
+    if !(0.0..=5.0).contains(&radius) {
+        return Err(anyhow!("boundary_recovery_radius_m must be between 0 and 5 m"));
+    }
+    if !(0.0..=180.0).contains(&p.boundary_recovery_blind_rear_deg) {
+        return Err(anyhow!("boundary_recovery_blind_rear_deg must be between 0 and 180 degrees"));
+    }
+    if p.boundary_recovery_enabled() && (p.scan_collision_radius == 0.0
+        || p.boundary_recovery_scan_frame.is_empty() || p.follow_controller != "greedy"
+        || p.external_pose_max_age_sec <= 0.0 || p.map_clear_from_scan)
+    {
+        return Err(anyhow!(
+            "boundary recovery requires greedy, scan_collision_radius > 0, a base-frame scan, \
+             external_pose_max_age_sec > 0 and map_clear_from_scan: false"
+        ));
     }
     if p.map_scale < 1 {
         return Err(anyhow!("map_scale must be >= 1, got {}", p.map_scale));

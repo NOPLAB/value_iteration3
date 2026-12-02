@@ -86,12 +86,21 @@ pub fn wait_for_map(
     executor: &mut Executor,
     wait_sec: i64,
 ) -> Result<nav_msgs::msg::OccupancyGrid> {
+    wait_for_grid(node, executor, "map", wait_sec)
+}
+
+pub fn wait_for_grid(
+    node: &Node,
+    executor: &mut Executor,
+    topic: &str,
+    wait_sec: i64,
+) -> Result<nav_msgs::msg::OccupancyGrid> {
     use std::sync::mpsc::sync_channel;
 
     let (tx, rx) = sync_channel::<nav_msgs::msg::OccupancyGrid>(1);
 
     let _sub = node.create_subscription::<nav_msgs::msg::OccupancyGrid, _>(
-        "map".transient_local().reliable().keep_last(1),
+        topic.transient_local().reliable().keep_last(1),
         move |msg: nav_msgs::msg::OccupancyGrid| {
             let _ = tx.try_send(msg);
         },
@@ -103,7 +112,7 @@ pub fn wait_for_map(
             return Ok(msg);
         }
         if Instant::now() > deadline {
-            return Err(anyhow!("map not received within {} seconds", wait_sec));
+            return Err(anyhow!("{topic} not received within {wait_sec} seconds"));
         }
         executor.spin(SpinOptions::default().timeout(Duration::from_millis(100)));
     }
@@ -116,6 +125,7 @@ pub fn build_core(
     solver: U64Solver,
     map_msg: &nav_msgs::msg::OccupancyGrid,
     costs: Option<Vec<u8>>,
+    recovery_mask: Option<&nav_msgs::msg::OccupancyGrid>,
 ) -> Result<(PlannerCore, Loc, Option<Prefetcher>)> {
     let grid_view = OccupancyGridView {
         width: map_msg.info.width,
@@ -472,6 +482,31 @@ pub fn build_core(
         Prefetcher::spawn(build.clone(), cfg)
     });
     let mut core = PlannerCore::new(build, cfg);
+    if params.boundary_recovery_enabled() {
+        let origin = &map_msg.info.origin.orientation;
+        if map_msg.header.frame_id != params.global_frame.as_str()
+            || origin.x != 0.0 || origin.y != 0.0 || origin.z != 0.0 || origin.w.abs() != 1.0
+        {
+            return Err(anyhow!("boundary recovery requires an axis-aligned map in global_frame"));
+        }
+        if let Some(mask) = recovery_mask {
+            if mask.header.frame_id != map_msg.header.frame_id
+                || mask.info.width != map_msg.info.width
+                || mask.info.height != map_msg.info.height
+                || mask.info.resolution != map_msg.info.resolution
+                || mask.info.origin != map_msg.info.origin
+            {
+                return Err(anyhow!("boundary recovery mask geometry must match /map"));
+            }
+        }
+        let mut physical = occupancy_view_to_vi_grid(&grid_view, true);
+        physical.data.clone_from(&map_msg.data);
+        core = core.with_boundary_recovery(
+            physical, recovery_mask.map(|mask| mask.data.as_slice()), params.boundary_recovery_radius_m,
+        ).ok_or_else(|| anyhow!(
+            "invalid boundary recovery mask, or band exceeds 128 cells or 8 million states"
+        ))?;
+    }
     if let Some(pf) = prefetch.clone() {
         core = core.with_prefetch(pf);
     }
