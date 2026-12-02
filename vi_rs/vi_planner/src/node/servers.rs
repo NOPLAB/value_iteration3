@@ -326,12 +326,8 @@ pub fn nav_to_pose_server(
     )?)
 }
 
-/// `/goal_pose` 購読 (bt_navigator の goal_pose→NavigateToPose 変換の置き換え)。
-///
-/// RViz の「Nav2 Goal」も「2D Goal Pose」も PoseStamped をこのトピックへ出す
-/// だけで、アクションに変換するのは bt_navigator だった — standalone はそれも
-/// 置き換えているのでここで直接受ける。経路はアクションと同じ [`run_goal`]、
-/// 違いは feedback/result の宛先が無いことだけ (プリエンプトの席も同じ 1 つ)。
+/// `/goal_pose` から直接追従する。アクションと同じ [`run_goal`] と
+/// プリエンプト枠を使うが、feedback/result の宛先はない。
 pub fn goal_pose_sub(
     node: &Node,
     w: &Wiring,

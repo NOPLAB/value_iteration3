@@ -161,6 +161,7 @@ def generate_launch_description():
                     {'use_sim_time': use_sim_time,
                      'pose_topic': pose_topic,
                      'scan_topic': scan_topic,
+                     'subscribe_goal_pose': False,  # bt_navigator owns goal_pose here.
                      'follow': ParameterValue(use_vi_local, value_type=bool)}],
         arguments=['--ros-args', '--log-level', log_level],
         remappings=remappings + [('cmd_vel', 'cmd_vel_nav')])

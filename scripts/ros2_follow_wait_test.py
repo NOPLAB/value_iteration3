@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run after ros2-build, with the ROS and vi_ros2_ws environments sourced."""
 
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,6 +24,7 @@ def main():
         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
     )
     pose_pub = node.create_publisher(PoseWithCovarianceStamped, "mcl_pose", 10)
+    goal_pub = node.create_publisher(PoseStamped, "goal_pose", 10)
     scan_pub = node.create_publisher(LaserScan, "scan", 10)
     estimates = []
     estimate_sub = node.create_subscription(PoseStamped, "viola_pose", estimates.append, 10)
@@ -94,13 +94,36 @@ def main():
     executable = Path(__file__).resolve().parents[1] / (
         "vi_ros2_ws/install/lib/vi_planner/vi_planner"
     )
+    command = [
+        str(executable), "--ros-args", "-p", "goal_retry_limit:=0",
+        "-p", "vi_threads:=1", "-p", "map_penalty_radius:=0.0", "-p", "scan_penalty:=0",
+    ]
+    with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
+        [*command, "-p", "standalone:=false"], stdout=log, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            spin_until(lambda: pose_pub.get_subscription_count() > 0)
+            publish_pose(1.0)
+            spin_until(lambda: estimates and estimates[-1].pose.position.x == 1.0)
+            spin_until(lambda: goal_pub.get_subscription_count() == 1)
+            goal = PoseStamped()
+            goal.header.frame_id = "map"
+            goal.pose.position.x = 2.5
+            goal.pose.position.y = 1.5
+            goal.pose.orientation.w = 1.0
+            goal_pub.publish(goal)
+            spin_until(lambda: any(cmd.linear.x > 0.0 for cmd in commands))
+            print("PASS: /goal_pose starts following with standalone off", flush=True)
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+            log.seek(0)
+            print(log.read(), flush=True)
+
     with tempfile.TemporaryFile(mode="w+") as log:
-        process = subprocess.Popen([
-            str(executable), "--ros-args",
-            "-p", "standalone:=true", "-p", "goal_retry_limit:=0",
-            "-p", "vi_threads:=1", "-p", "map_penalty_radius:=0.0",
-            "-p", "scan_penalty:=0",
-        ], stdout=log, stderr=subprocess.STDOUT, env=os.environ.copy())
+        process = subprocess.Popen(
+            [*command, "-p", "standalone:=true"], stdout=log, stderr=subprocess.STDOUT,
+        )
         try:
             spin_until(lambda: client.server_is_ready())
             handle, result = send_goal()
