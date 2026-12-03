@@ -10,6 +10,7 @@ const MAX_BAND_STATES: usize = 8_000_000;
 pub(super) struct Motion {
     pub fw: f64,
     pub rot: f64,
+    pub action: usize,
 }
 
 struct Edge {
@@ -43,9 +44,11 @@ impl Field {
         let motions: Vec<_> = build
             .actions
             .iter()
-            .map(|a| Motion {
+            .enumerate()
+            .map(|(action, a)| Motion {
                 fw: a.delta_fw,
                 rot: a.delta_rot.to_radians(),
+                action,
             })
             .collect();
         let edges: Vec<Vec<_>> = (0..build.theta_cell_num)

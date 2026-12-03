@@ -191,15 +191,8 @@ impl<'a> Search<'a> {
             return false;
         }
         let radius = self.core.cfg.scan_collision_radius.max(0.0);
-        if !map_segment_free(&self.core.build.grid, from, to, radius) {
-            return false;
-        }
-        let dx = to.x - from.x;
-        let dy = to.y - from.y;
-        let along = PoseView { x: from.x, y: from.y, yaw_rad: dy.atan2(dx) };
-        radius == 0.0
-            || (!self.collision.overlaps(along, radius)
-                && !self.collision.blocks(along, dx.hypot(dy), 0.0, radius))
+        map_segment_free(&self.core.build.grid, from, to, radius)
+            && !self.collision.blocks_segment(from, to, radius)
     }
 }
 

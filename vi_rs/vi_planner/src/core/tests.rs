@@ -8,6 +8,7 @@ use vi_lib::params::{MAX_COST, PROB_BASE_BIT};
 use vi_lib::solvers::frontier2d_sparse_compact::{CompactSink, RamSink};
 
 mod boundary_escape;
+mod terminal_contract;
 
 const RES: f64 = 0.05;
 
@@ -40,7 +41,7 @@ fn build(size: i32) -> BuildParams {
         map_penalty: 30.0,
         goal_margin_radius: 0.2,
         goal_plan_radius: None,
-        goal_margin_theta: 180,
+        goal_margin_theta: 180.0,
         local_xy_range: 1.0,
         local_shape: LocalShapeConfig { range_m: 1.0, ..Default::default() },
         patch_slack_cells: 2,
@@ -186,6 +187,7 @@ fn looping_plan(blocked: bool) -> (PlannerCore, PoseView, PoseView) {
         goal_x: goal.x,
         goal_y: goal.y,
         goal_t_deg: 0,
+        goal_yaw_rad: 0.0,
         field: Field::Dense(Box::new(field)),
         partial: false,
     });
@@ -255,6 +257,7 @@ fn grazing_rollout(wall_after_first_action: bool) -> (PlannerCore, PoseView, Pos
         goal_x: goal.x,
         goal_y: goal.y,
         goal_t_deg: 0,
+        goal_yaw_rad: 0.0,
         field: Field::Dense(Box::new(field)),
         partial: false,
     });
@@ -561,7 +564,7 @@ fn compact_terminal_approach_enters_the_circle_before_finishing_the_heading() {
     b.grid.resolution = 0.3;
     b.goal_margin_radius = 0.3;
     b.goal_plan_radius = Some(0.625);
-    b.goal_margin_theta = 20;
+    b.goal_margin_theta = 20.0;
     b.actions = vec![
         Action::new("approach", 0.25, 0.0, 0).with_goal_inclusion(5.0),
         Action::new("right", 0.0, -30.0, 1).with_goal_inclusion(5.0),
@@ -596,7 +599,7 @@ fn compact_terminal_approach_turns_before_leaving_a_tangent_arrival_circle() {
     b.grid.resolution = 0.3;
     b.goal_margin_radius = 0.4;
     b.goal_plan_radius = Some(1.05);
-    b.goal_margin_theta = 20;
+    b.goal_margin_theta = 20.0;
     b.actions = [
         (0.8, 0.0), (0.8, -12.0), (0.8, 12.0), (0.0, -30.0), (0.0, 30.0),
         (-0.25, 0.0), (0.25, 0.0), (0.25, -30.0), (0.25, 30.0), (0.35, 0.0),

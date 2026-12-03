@@ -5,6 +5,7 @@ mod grid;
 mod motion;
 
 use std::collections::HashMap;
+use vi_lib::action::{Action, GoalCellDistance};
 use vi_lib::bridge::PoseView;
 use vi_lib::msg::OccupancyGrid;
 use vi_lib::params::PROB_BASE;
@@ -61,7 +62,7 @@ impl PlannerCore {
     /// The ordinary controller is still responsible for every pose with its
     /// own action. Without one, greedy neighbor borrowing cannot bypass recovery.
     pub fn boundary_recovery_needed(&self, pose: PoseView) -> bool {
-        self.boundary_recovery.as_ref().is_some_and(|recovery| {
+        !self.at_safe_arrival_pose(pose) && self.boundary_recovery.as_ref().is_some_and(|recovery| {
             recovery.cell(pose).is_none()
                 || !self.local().is_some_and(|local| {
                     let vi = &local.base;
@@ -82,7 +83,7 @@ impl PlannerCore {
         let cell = recovery.cell(pose)?;
         let cached = self.cached.as_ref()?;
         let choose = |policy: &dyn PolicyView| {
-            recovery.choose(cell, policy, |motion| {
+            recovery.choose(cell, policy, &self.build.actions, |motion| {
                 let drive = recovery.drive(pose, motion)?;
                 self.boundary_drive_safe(pose, &drive, drive.duration, scan)
                     .then_some(drive)
@@ -101,6 +102,11 @@ impl PlannerCore {
         remaining: f64,
         scan: &RecoveryScan,
     ) -> bool {
+        let Some(goal) = self.cached.as_ref() else { return false };
+        let (dx, dy) = (pose.x - goal.goal_x, pose.y - goal.goal_y);
+        if !self.build.actions[drive.action].available_at(dx * dx + dy * dy) {
+            return false;
+        }
         self.permits_motion(
             pose,
             drive.linear * remaining,
@@ -226,11 +232,16 @@ impl BoundaryRecovery {
         &self,
         cell: Cell,
         policy: &dyn PolicyView,
+        actions: &[Action],
         mut command: impl FnMut(Motion) -> Option<RecoveryDrive>,
     ) -> Option<RecoveryDrive> {
+        let (gx, gy, _) = policy.goal();
+        let distance = GoalCellDistance::new(policy.map_origin(), (gx, gy), policy.xy_resolution());
         let mut live = LiveOutlets {
             field: &self.field,
             policy,
+            actions,
+            distance,
             memo: HashMap::new(),
             budget: 2048,
         };
@@ -248,6 +259,8 @@ impl BoundaryRecovery {
 struct LiveOutlets<'a> {
     field: &'a Field,
     policy: &'a dyn PolicyView,
+    actions: &'a [Action],
+    distance: GoalCellDistance,
     memo: HashMap<Cell, bool>,
     budget: usize,
 }
@@ -271,9 +284,13 @@ impl LiveOutlets<'_> {
         let answer = if self.field.rank(cell) == Some(0) {
             self.outlet_live(x, y, heading)
         } else {
+            let distance = self.distance.squared_at(x, y);
             self.field
                 .descending(cell)
-                .any(|(_, outcomes)| self.all_live(cell, outcomes))
+                .any(|(motion, outcomes)| {
+                    self.actions[motion.action].available_at(distance)
+                        && self.all_live(cell, outcomes)
+                })
         };
         self.memo.insert(cell, answer);
         answer

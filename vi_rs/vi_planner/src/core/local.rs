@@ -222,6 +222,9 @@ impl PlannerCore {
     /// `posToAction` 相当 (方策が無ければ近傍借用)、dwa は連続行動。
     /// compact 経路では `set_window` でパッチを起こしてから呼ぶこと。
     pub fn decide(&self, pose: PoseView) -> Decision {
+        if self.at_safe_arrival_pose(pose) {
+            return Decision::Goal;
+        }
         let Some(local) = self.local() else { return Decision::NoAction };
         let (x, y, t) = pose_to_cell(&local.base, pose.x, pose.y, pose.yaw_rad);
         let vi = &local.base;

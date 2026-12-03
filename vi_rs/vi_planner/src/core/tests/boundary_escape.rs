@@ -7,7 +7,18 @@ fn at(x: i32) -> PoseView {
 }
 
 fn room(compact: bool, tagged: bool, radius: f64, no_entry: bool) -> PlannerCore {
+    room_with_actions(compact, tagged, radius, no_entry, actions())
+}
+
+fn room_with_actions(
+    compact: bool,
+    tagged: bool,
+    radius: f64,
+    no_entry: bool,
+    actions: Vec<Action>,
+) -> PlannerCore {
     let mut b = build(40);
+    b.actions = actions;
     b.grid.resolution = CELL;
     b.map_penalty = 10_000.0;
     b.map_penalty_radius = 0.0;
@@ -70,6 +81,30 @@ fn boundary_escape_descends_without_making_a_normal_path() {
             Err(PlanError::Rollout(RolloutStatus::NoAction))
         ));
     }
+}
+
+#[test]
+fn boundary_escape_cannot_use_a_near_only_forward_action_far_from_the_goal() {
+    let mut core = room_with_actions(
+        true,
+        true,
+        2.0,
+        false,
+        vec![
+            Action::new("ordinary reverse", -0.3, 0.0, 0).with_goal_exclusion(1.5),
+            Action::new("near forward", 0.3, 0.0, 1).with_goal_inclusion(1.5),
+            Action::new("left", 0.0, 30.0, 2),
+            Action::new("right", 0.0, -30.0, 3),
+        ],
+    );
+    let start = at(14);
+    core.prepare_goal(at(29), &AtomicBool::new(false)).expect("goal");
+    core.set_window(start);
+    assert!(core.boundary_recovery_needed(start));
+
+    let drive = core.boundary_drive(start, &scan(None));
+
+    assert!(drive.is_none_or(|drive| drive.linear <= 0.0), "{drive:?}");
 }
 
 #[test]

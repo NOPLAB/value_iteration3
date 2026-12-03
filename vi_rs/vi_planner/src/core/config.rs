@@ -15,7 +15,7 @@ pub struct BuildParams {
     pub goal_margin_radius: f64,
     /// Optional separate seed radius; it does not change the radius for arrival.
     pub goal_plan_radius: Option<f64>,
-    pub goal_margin_theta: i32,
+    pub goal_margin_theta: f64,
     /// 追従のローカルウィンドウ半径 [m] (本家 `ValueIteratorLocal` は 1.0 固定)。
     /// `local_shape.range_m` と同じ値 — compact パッチの寸法計算が読む。
     pub local_xy_range: f64,
@@ -38,6 +38,10 @@ impl BuildParams {
 
     pub(super) fn planning_radius(&self) -> f64 {
         self.goal_plan_radius.unwrap_or(self.goal_margin_radius)
+    }
+
+    pub(super) fn planning_theta(&self) -> i32 {
+        self.goal_margin_theta as i32
     }
 }
 

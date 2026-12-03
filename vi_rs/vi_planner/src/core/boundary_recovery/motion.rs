@@ -26,6 +26,7 @@ pub struct RecoveryDrive {
     pub angular: f64,
     pub duration: f64,
     pub(super) rank: u8,
+    pub(super) action: usize,
 }
 
 /// A complete base-frame observation. A partial or malformed scan never
@@ -114,6 +115,7 @@ impl BoundaryRecovery {
             angular: motion.rot / duration,
             duration,
             rank,
+            action: motion.action,
         })
     }
 

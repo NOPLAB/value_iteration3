@@ -7,6 +7,10 @@ impl PlannerCore {
     /// (広域側の計画要求が別ゴールで solve し直すとキャッシュが差し替わるため)。
     pub fn is_cached_goal(&self, goal: PoseView) -> bool {
         self.cache_matches(&goal, yaw_to_goal_theta_deg(goal.yaw_rad))
+            && (self.build.goal_plan_radius.is_none()
+                || self.cached.as_ref().is_some_and(|c| {
+                    super::terminal::angle_error(c.goal_yaw_rad, goal.yaw_rad) <= 1e-12
+                }))
     }
 
     pub(super) fn cache_matches(&self, goal: &PoseView, goal_t_deg: i32) -> bool {
@@ -92,12 +96,17 @@ impl PlannerCore {
         let mut stats =
             SolveStats { solved_now: false, iters: 0, adopted: false, partial: false };
 
-        if self.cache_matches(&goal, goal_t_deg) {
+        if let Some(cached) = self
+            .cached
+            .as_mut()
+            .filter(|c| goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), (goal.x, goal.y, goal_t_deg)))
+        {
+            cached.goal_yaw_rad = goal.yaw_rad;
+            stats.partial = cached.partial;
             // ここも注文の入口。BT は追従中も 1Hz で計画を投げ直すので、最初の
             // 1 回で注文できていなくても (並びがまだ届いていない等) 次の tick で
             // 拾える。同じ点の注文は 2 回目以降 no-op。
             self.request_next(goal);
-            stats.partial = self.cached.as_ref().is_some_and(|c| c.partial);
             return Ok(stats);
         }
 
@@ -140,9 +149,10 @@ impl PlannerCore {
             Some(c) if c.partial && cancel.load(Ordering::Relaxed) => {
                 return Err(PlanError::Cancelled);
             }
-            Some(c) => {
+            Some(mut c) => {
                 stats.adopted = true;
                 stats.partial = c.partial;
+                c.goal_yaw_rad = goal.yaw_rad;
                 c
             }
             None => {
@@ -155,6 +165,7 @@ impl PlannerCore {
                     goal_x: goal.x,
                     goal_y: goal.y,
                     goal_t_deg,
+                    goal_yaw_rad: goal.yaw_rad,
                     field,
                     partial: stats.partial,
                 }
@@ -244,7 +255,7 @@ impl PlannerCore {
         self.plan_with_recovery_scan(start, goal, cancel, on_chunk, || None)
     }
 
-    /// Read the latest queued, posed scan only if recovery is needed, after solving.
+    /// Use the latest queued, posed scan for split-goal plans and for recovery.
     pub fn plan_with_recovery_scan(
         &mut self,
         start: PoseView,
@@ -256,8 +267,10 @@ impl PlannerCore {
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
-        let mut blocked_at = self.blocked_rollout_at(start, &r);
-        if (!r.reached_goal() || blocked_at.is_some()) && self.discard_partial() {
+        if self.cached.as_ref().is_some_and(|c| c.partial)
+            && (!r.reached_goal() || self.blocked_rollout_at(start, &r, None).is_some())
+            && self.discard_partial()
+        {
             eprintln!(
                 "vi_planner: the not-yet-finished value function (early_start) does not roll out \
                  from ({:.2}, {:.2}): {:?} — solving this goal to convergence instead",
@@ -268,10 +281,9 @@ impl PlannerCore {
             // 時間はあるので、失う仕事より繰り返す失敗のほうが高い)。
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
-            blocked_at = self.blocked_rollout_at(start, &r);
         }
         let split_goal = self.build.goal_plan_radius.is_some();
-        let pending = if r.status == RolloutStatus::LoopDetected || blocked_at.is_some() || split_goal {
+        let pending = if r.status == RolloutStatus::LoopDetected || self.has_no_entry() || split_goal {
             pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
                 collision.observe(&scan, pose);
@@ -281,6 +293,7 @@ impl PlannerCore {
             None
         };
         let collision = pending.as_ref().unwrap_or(&self.scan_collision);
+        let blocked_at = self.blocked_rollout_at(start, &r, Some(collision));
         let missing_action = split_goal && r.status == RolloutStatus::NoAction;
         if r.status == RolloutStatus::LoopDetected || blocked_at.is_some() || missing_action {
             let tried = blocked_at.map_or(r.poses.as_slice(), |i| &r.poses[..=i]);
@@ -323,7 +336,12 @@ impl PlannerCore {
         ))
     }
 
-    fn blocked_rollout_at(&self, start: PoseView, rollout: &Rollout) -> Option<usize> {
+    fn blocked_rollout_at(
+        &self,
+        start: PoseView,
+        rollout: &Rollout,
+        collision: Option<&ScanCollision>,
+    ) -> Option<usize> {
         let check_map = self.build.goal_plan_radius.is_some() && rollout.reached_goal();
         if !check_map && !self.has_no_entry() {
             return None;
@@ -335,14 +353,12 @@ impl PlannerCore {
             y: start.y,
             yaw: start.yaw_rad,
         };
+        let radius = self.cfg.scan_collision_radius;
         rollout.poses[..count].iter().position(|&to| {
             let free = self.permits_segment(from, to)
-                && (!check_map || super::rollout_recovery::map_segment_free(
-                    &self.build.grid,
-                    from,
-                    to,
-                    self.cfg.scan_collision_radius,
-                ));
+                && (!check_map
+                    || (super::rollout_recovery::map_segment_free(&self.build.grid, from, to, radius)
+                        && !collision.is_some_and(|scan| scan.blocks_segment(from, to, radius))));
             from = to;
             !free
         })

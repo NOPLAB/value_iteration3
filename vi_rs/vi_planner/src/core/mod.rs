@@ -156,6 +156,7 @@ struct CachedGoal {
     goal_x: f64,
     goal_y: f64,
     goal_t_deg: i32,
+    goal_yaw_rad: f64,
     field: Field,
     /// まだ解き終わっていない場か ([`PlanConfig::early_start`])。背景の解き切りが
     /// 不動点に達すると [`PlannerCore::mark_complete`] が降ろす。

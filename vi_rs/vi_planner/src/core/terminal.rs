@@ -1,4 +1,4 @@
-//! Continuous arrival inside a compact planning seed.
+//! Continuous arrival and compact seed handoff.
 use std::f64::consts::{PI, TAU};
 
 use vi_lib::ctrl::unicycle_step;
@@ -15,36 +15,49 @@ impl PlannerCore {
             && (0..vi.cell_num_t).any(|heading| is_final(vi, x, y, heading))
     }
 
+    fn terminal_pose_clear(&self, pose: PoseView, collision: &ScanCollision) -> bool {
+        let current = PathPose { x: pose.x, y: pose.y, yaw: pose.yaw_rad };
+        let radius = self.cfg.scan_collision_radius;
+        self.permits_segment(current, current)
+            && map_segment_free(&self.build.grid, current, current, radius)
+            && !collision.overlaps(pose, radius)
+    }
+
+    fn within_arrival_tolerance(&self, pose: PoseView) -> bool {
+        self.cached.as_ref().is_some_and(|goal| {
+            (goal.goal_x - pose.x).hypot(goal.goal_y - pose.y) <= self.build.goal_margin_radius
+                && angle_error(pose.yaw_rad, goal.goal_yaw_rad)
+                    <= self.build.goal_margin_theta.to_radians()
+        })
+    }
+
+    pub(super) fn at_safe_arrival_pose(&self, pose: PoseView) -> bool {
+        self.build.goal_plan_radius.is_some()
+            && self.within_arrival_tolerance(pose)
+            && self.terminal_pose_clear(pose, &self.scan_collision)
+    }
+
     pub(super) fn finish_goal(&self, pose: PoseView, collision: &ScanCollision) -> Decision {
         let Some(goal) = self.cached.as_ref() else {
             return Decision::NoAction;
         };
-        let radius = self.cfg.scan_collision_radius;
-        let current = PathPose {
-            x: pose.x,
-            y: pose.y,
-            yaw: pose.yaw_rad,
-        };
-        if !self.permits_segment(current, current)
-            || !map_segment_free(&self.build.grid, current, current, radius)
-            || collision.overlaps(pose, radius)
-        {
+        if !self.terminal_pose_clear(pose, collision) {
             return Decision::NoAction;
         }
-        let tolerance = self.build.goal_margin_radius;
-        let goal_yaw = f64::from(goal.goal_t_deg).to_radians();
-        let yaw_tolerance = f64::from(self.build.goal_margin_theta).to_radians();
-        if (goal.goal_x - pose.x).hypot(goal.goal_y - pose.y) <= tolerance
-            && angle_error(pose.yaw_rad, goal_yaw) <= yaw_tolerance
-        {
+        if self.within_arrival_tolerance(pose) {
             return Decision::Goal;
         }
+        let current = PathPose { x: pose.x, y: pose.y, yaw: pose.yaw_rad };
+        let radius = self.cfg.scan_collision_radius;
+        let tolerance = self.build.goal_margin_radius;
+        let (dx, dy) = (goal.goal_x - pose.x, goal.goal_y - pose.y);
+        let goal_distance_squared = dx * dx + dy * dy;
 
         let score = |p: PathPose| {
             let (dx, dy) = (goal.goal_x - p.x, goal.goal_y - p.y);
             let distance = dx.hypot(dy);
             if distance <= tolerance {
-                (false, angle_error(p.yaw, goal_yaw))
+                (false, angle_error(p.yaw, goal.goal_yaw_rad))
             } else {
                 let bearing = dy.atan2(dx);
                 let facing = angle_error(p.yaw, bearing);
@@ -62,7 +75,7 @@ impl PlannerCore {
             .actions
             .iter()
             .filter_map(|action| {
-                if !action.available_at(0.0) {
+                if !action.available_at(goal_distance_squared) {
                     return None;
                 }
                 let (fw, rot_deg) = (action.delta_fw, action.delta_rot);
@@ -140,6 +153,6 @@ impl PlannerCore {
     }
 }
 
-fn angle_error(a: f64, b: f64) -> f64 {
+pub(super) fn angle_error(a: f64, b: f64) -> f64 {
     ((a - b + PI).rem_euclid(TAU) - PI).abs()
 }

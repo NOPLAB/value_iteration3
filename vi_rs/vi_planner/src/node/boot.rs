@@ -398,7 +398,7 @@ pub fn build_core(
         map_penalty: params.map_penalty as f64,
         goal_margin_radius: params.goal_margin_radius,
         goal_plan_radius,
-        goal_margin_theta: params.goal_margin_theta_deg as i32,
+        goal_margin_theta: params.goal_margin_theta_deg,
         local_xy_range: params.local_xy_range,
         local_shape: LocalShapeConfig {
             // validate() 済みなので必ず解ける。
