@@ -329,7 +329,7 @@ pub(super) fn new_patch(build: &BuildParams) -> Result<Patch, PlanError> {
         build.theta_cell_num,
         build.map_penalty_radius,
         build.map_penalty,
-        build.goal_margin_radius,
+        build.planning_radius(),
         build.goal_margin_theta,
     );
     vi.set_local_shape(build.local_shape);
@@ -387,7 +387,7 @@ pub(super) fn new_repair(build: &BuildParams, reach: i32) -> Result<Repair, Plan
         build.theta_cell_num,
         build.map_penalty_radius,
         build.map_penalty,
-        build.goal_margin_radius,
+        build.planning_radius(),
         build.goal_margin_theta,
     );
     // パッチと同じ幾何なので同じはずだが、halo が凍結境界として足りることは
@@ -642,7 +642,7 @@ impl PlannerCore {
             nt,
             self.build.map_penalty_radius,
             self.build.map_penalty,
-            self.build.goal_margin_radius,
+            self.build.planning_radius(),
             self.build.goal_margin_theta,
             goal.x,
             goal.y,

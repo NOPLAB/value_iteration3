@@ -44,6 +44,7 @@ mod compact;
 mod config;
 mod goal;
 mod local;
+mod local_escape;
 mod propagation;
 mod rollout_recovery;
 mod solve;
@@ -52,6 +53,7 @@ mod global;
 mod prefetch;
 mod scan_collision;
 mod no_entry;
+mod terminal;
 mod value_grid;
 #[cfg(test)]
 mod tests;
@@ -383,12 +385,19 @@ impl SolveObserver for SolveDirector<'_> {
 }
 
 /// `(ix, iy, it)` に方策があれば Decision::Action を返す (読み取り専用)。
-fn action_at(vi: &ValueIterator, ix: i32, iy: i32, it: i32) -> Option<Decision> {
+fn action_at(
+    vi: &ValueIterator,
+    (ix, iy, it): (i32, i32, i32),
+    (from_x, from_y): (i32, i32),
+) -> Option<Decision> {
     let id = optimal_action_at(vi, ix, iy, it);
     if id < 0 {
         return None;
     }
     let a = vi.actions.iter().find(|a| a.id == id)?;
+    if !a.available_at(vi.goal_cell_distance().squared_at(from_x, from_y)) {
+        return None;
+    }
     Some(Decision::Action { id: Some(id as usize), fw: a.delta_fw, rot_deg: a.delta_rot })
 }
 

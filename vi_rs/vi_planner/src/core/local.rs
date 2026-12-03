@@ -224,47 +224,56 @@ impl PlannerCore {
     pub fn decide(&self, pose: PoseView) -> Decision {
         let Some(local) = self.local() else { return Decision::NoAction };
         let (x, y, t) = pose_to_cell(&local.base, pose.x, pose.y, pose.yaw_rad);
-        if is_final(&local.base, x, y, t) {
+        let vi = &local.base;
+        if self.is_terminal_cell(vi, x, y) {
+            return self.finish_goal(pose, &self.scan_collision);
+        }
+        if is_final(vi, x, y, t) {
             return Decision::Goal;
         }
-        let vi = &local.base;
         let radius = self.cfg.scan_collision_radius;
         let greedy = self.cfg.follow_controller == FollowKind::Greedy && radius > 0.0;
-        let decision = self.follow.decide(vi, &self.cfg, pose);
+        let mut decision = self.follow.decide(vi, &self.cfg, pose);
         match decision {
             Decision::Goal => return decision,
-            Decision::Action { fw, rot_deg, .. }
-                if self.permits_motion(pose, fw, rot_deg)
-                    && !self.scan_collision.blocks(pose, fw, rot_deg, radius) =>
-            {
-                return decision;
-            }
+            Decision::Action { fw, rot_deg, .. } if self.action_clear(pose, (fw, rot_deg)) => {}
             Decision::NoAction if !greedy => return decision,
-            Decision::NoAction | Decision::Action { .. } => {}
+            Decision::NoAction | Decision::Action { .. } => {
+                if !vi.in_map_area(x, y) {
+                    return Decision::NoAction;
+                }
+                let state = &vi.states[vi.to_index(x, y, t) as usize];
+                if !state.free {
+                    return Decision::NoAction;
+                }
+                decision = vi
+                    .actions
+                    .iter()
+                    .filter_map(|action| {
+                        let (fw, rot_deg) = (action.delta_fw, action.delta_rot);
+                        let cost = self.safe_cost(vi, state, (x, y, t), pose, action)?;
+                        Some((
+                            cost,
+                            Decision::Action {
+                                id: Some(action.id as usize),
+                                fw,
+                                rot_deg,
+                            },
+                        ))
+                    })
+                    .min_by_key(|&(rank, _)| rank)
+                    .map_or(Decision::NoAction, |(_, alternative)| alternative);
+            }
         }
-        if !vi.in_map_area(x, y) {
-            return Decision::NoAction;
+        if greedy
+            && self.build.goal_plan_radius.is_some()
+            && matches!(decision, Decision::Action { fw: 0.0, .. })
+        {
+            if let Some(escape) = self.forward_escape(vi, pose) {
+                return escape;
+            }
         }
-        let state = &vi.states[vi.to_index(x, y, t) as usize];
-        if !state.free {
-            return Decision::NoAction;
-        }
-        vi.actions
-            .iter()
-            .filter_map(|action| {
-                let (fw, rot_deg) = (action.delta_fw, action.delta_rot);
-                let cost = self.safe_cost(vi, state, (x, y, t), pose, action)?;
-                Some((
-                    cost,
-                    Decision::Action {
-                        id: Some(action.id as usize),
-                        fw,
-                        rot_deg,
-                    },
-                ))
-            })
-            .min_by_key(|&(rank, _)| rank)
-            .map_or(Decision::NoAction, |(_, alternative)| alternative)
+        decision
     }
 
     /// 制御ループの 1 tick 分の判断。[`Self::decide`] に加え、greedy の行動を
@@ -302,7 +311,7 @@ impl PlannerCore {
     fn continue_action(&self, pose: PoseView, id: usize) -> Option<Decision> {
         let vi = &self.local()?.base;
         let (x, y, t) = pose_to_cell(vi, pose.x, pose.y, pose.yaw_rad);
-        if !vi.in_map_area(x, y) || is_final(vi, x, y, t) {
+        if !vi.in_map_area(x, y) || is_final(vi, x, y, t) || self.is_terminal_cell(vi, x, y) {
             return None;
         }
         let state = &vi.states[vi.to_index(x, y, t) as usize];
@@ -323,10 +332,7 @@ impl PlannerCore {
         pose: PoseView,
         action: &Action,
     ) -> Option<u64> {
-        let radius = self.cfg.scan_collision_radius;
-        if !self.permits_motion(pose, action.delta_fw, action.delta_rot)
-            || self.scan_collision.blocks(pose, action.delta_fw, action.delta_rot, radius)
-        {
+        if !self.action_clear(pose, (action.delta_fw, action.delta_rot)) {
             return None;
         }
         // Neither discard a candidate because the current policy was
@@ -346,6 +352,14 @@ impl PlannerCore {
         }
         let cost = vi.action_cost(state, action);
         (cost < MAX_COST).then_some(cost)
+    }
+
+    pub(super) fn action_clear(&self, pose: PoseView, motion: (f64, f64)) -> bool {
+        let radius = self.cfg.scan_collision_radius;
+        self.permits_motion(pose, motion.0, motion.1)
+            && !self.scan_collision.blocks(pose, motion.0, motion.1, radius)
+            && (self.build.goal_plan_radius.is_none()
+                || super::rollout_recovery::map_motion_free(&self.build.grid, pose, motion, radius))
     }
 
     /// belief 仮説集合での判断 (QMDP — [`qmdp_decide`])。読む場は [`Self::decide`]

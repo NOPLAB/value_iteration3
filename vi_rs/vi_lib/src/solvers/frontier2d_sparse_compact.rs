@@ -660,6 +660,7 @@ fn relax_column_async_masked(
     let (pen_self, eval) = view.column_metadata(row, col);
     let eval_mask = eval_mask & eval;
     let column = &view.cp[row][col_start..col_start + g.nt as usize];
+    let goal_distance_squared = g.goal_cells.squared_at(ix, iy);
     let mut ups = 0u64;
     let mut cmask = 0u64;
     let (mut mn, mut mx) = (MAX_COST, MAX_COST);
@@ -674,7 +675,10 @@ fn relax_column_async_masked(
         let eval_this = (eval_mask >> it) & 1 == 1;
         let new_v = if eval_this {
             let mut min_cost = MAX_COST;
-            for per_theta in transitions {
+            for (per_theta, region) in transitions.iter().zip(&g.goal_regions) {
+                if !region.contains(goal_distance_squared) {
+                    continue;
+                }
                 let c = action_cost_fused(view, &per_theta[it], pad_col);
                 if c < min_cost {
                     min_cost = c;
@@ -724,6 +728,7 @@ fn finalize_column(
     let mut buf_v = vec![MAX_COST; ntu];
     let mut buf_a = vec![-1i32; ntu];
     let mut cnt = 0u64;
+    let goal_distance_squared = g.goal_cells.squared_at(ix, iy);
     for it in 0..nt {
         let pad_idx = (pad_col + it as i64) as usize;
         let cp = store.get(pad_idx);
@@ -736,6 +741,9 @@ fn finalize_column(
             let mut min_cost = MAX_COST;
             let mut min_action = -1i32;
             for (ai, per_theta) in g.precomp.iter().enumerate() {
+                if !g.goal_regions[ai].contains(goal_distance_squared) {
+                    continue;
+                }
                 let c = action_cost_fused(store, &per_theta[it as usize], pad_col);
                 if c < min_cost {
                     min_cost = c;

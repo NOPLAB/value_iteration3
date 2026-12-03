@@ -25,6 +25,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::action::{GoalActionRegion, GoalCellDistance};
 use crate::params::{MAX_COST, PROB_BASE_BIT};
 use crate::solvers::observe::{
     MaterializeProbe, SolveFlow, SolveObserver, SolveOutcome,
@@ -89,6 +90,8 @@ pub(crate) struct Geom {
     pub(crate) mx: i32,
     pub(crate) my: i32,
     pub(crate) row_stride: i64,
+    pub(crate) goal_cells: GoalCellDistance,
+    pub(crate) goal_regions: Vec<GoalActionRegion>,
 }
 
 impl Geom {
@@ -98,7 +101,9 @@ impl Geom {
         let nx_pad = nx + 2 * mx;
         let row_stride = (nt * nx_pad) as i64;
         let precomp = build_precomp(vi, nt, row_stride);
-        Self { precomp, nx, ny, nt, mx, my, row_stride }
+        let goal_cells = vi.goal_cell_distance();
+        let goal_regions = vi.actions.iter().map(|a| a.goal_region).collect();
+        Self { precomp, nx, ny, nt, mx, my, row_stride, goal_cells, goal_regions }
     }
 
     /// セル (ix,iy) の θ=0 列ベース (パディング座標フラット)。

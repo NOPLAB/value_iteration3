@@ -39,6 +39,7 @@ fn build(size: i32) -> BuildParams {
         map_penalty_radius: 0.1,
         map_penalty: 30.0,
         goal_margin_radius: 0.2,
+        goal_plan_radius: None,
         goal_margin_theta: 180,
         local_xy_range: 1.0,
         local_shape: LocalShapeConfig { range_m: 1.0, ..Default::default() },
@@ -87,6 +88,68 @@ fn cfg_compact() -> PlanConfig {
 
 fn pose(x: f64, y: f64, yaw: f64) -> PoseView {
     PoseView { x, y, yaw_rad: yaw }
+}
+
+#[test]
+fn compact_rollout_and_follow_switch_to_slower_actions_near_the_goal() {
+    let mut b = build(60);
+    b.actions[0] = Action::new("fast forward", 0.4, 0.0, 0).with_goal_exclusion(1.0);
+    b.actions.push(Action::new("slow forward", 0.2, 0.0, 6));
+    let cfg = PlanConfig { path_spacing: 0.0, ..cfg_compact() };
+    let mut core = PlannerCore::new(b, cfg);
+    let start = pose(0.725, 1.525, 0.0);
+    let near = pose(1.925, 1.525, 0.0);
+    let goal = pose(2.525, 1.525, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("solve");
+
+    let rollout = core.rollout(start);
+    assert!(rollout.reached_goal(), "{:?}", rollout.status);
+    assert!(rollout.poses.windows(2).any(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y) > 0.3));
+    for p in rollout.poses.windows(2).take(rollout.poses.len() - 2) {
+        if (goal.x - p[0].x).hypot(goal.y - p[0].y) < 0.96 {
+            assert!((p[1].x - p[0].x).hypot(p[1].y - p[0].y) < 0.21);
+        }
+    }
+
+    core.set_window(start);
+    assert!(matches!(core.decide_tick(start), Decision::Action { id: Some(0), .. }));
+    core.set_window(near);
+    assert!(matches!(
+        core.decide_tick(near),
+        Decision::Action { fw, .. } if fw.abs() <= 0.2
+    ));
+}
+
+#[test]
+fn compact_rollout_and_follow_use_disjoint_goal_action_sets() {
+    let mut b = build(60);
+    b.actions[0] = Action::new("outside forward", 0.4, 0.0, 0);
+    b.actions = b.actions.into_iter().map(|a| a.with_goal_exclusion(1.0)).collect();
+    b.actions.extend([
+        Action::new("inside forward", 0.2, 0.0, 6).with_goal_inclusion(1.0),
+        Action::new("inside back", -0.2, 0.0, 7).with_goal_inclusion(1.0),
+        Action::new("inside right", 0.0, -20.0, 8).with_goal_inclusion(1.0),
+        Action::new("inside left", 0.0, 20.0, 9).with_goal_inclusion(1.0),
+    ]);
+    let cfg = PlanConfig { path_spacing: 0.0, ..cfg_compact() };
+    let mut core = PlannerCore::new(b, cfg);
+    let start = pose(0.725, 1.525, 0.0);
+    let near = pose(1.925, 1.525, 0.0);
+    let goal = pose(2.525, 1.525, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("solve");
+
+    let rollout = core.rollout(start);
+    assert!(rollout.reached_goal(), "{:?}", rollout.status);
+    let steps: Vec<_> = rollout.poses.windows(2).map(|p| p[1].x - p[0].x).collect();
+    assert!(steps.iter().any(|step| *step > 0.39));
+    assert!(steps.iter().rev().skip(1).take(2).all(|step| step.abs() <= 0.201));
+
+    core.set_window(start);
+    let outside = core.decide_tick(start);
+    assert!(matches!(outside, Decision::Action { id: Some(0..=5), .. }), "{outside:?}");
+    core.set_window(near);
+    let inside = core.decide_tick(near);
+    assert!(matches!(inside, Decision::Action { id: Some(6..=9), .. }), "{inside:?}");
 }
 
 fn looping_plan(blocked: bool) -> (PlannerCore, PoseView, PoseView) {
@@ -146,6 +209,187 @@ fn plan_does_not_escape_by_jumping_a_wall_between_free_endpoints() {
     ));
 }
 
+fn grazing_rollout(wall_after_first_action: bool) -> (PlannerCore, PoseView, PoseView) {
+    let mut b = build(12);
+    b.grid.resolution = 0.3;
+    let wall_column = if wall_after_first_action { 8 } else { 6 };
+    b.grid.data[5 * 12 + wall_column] = 100;
+    b.goal_plan_radius = Some(0.625);
+    b.goal_margin_radius = 0.3;
+    b.theta_cell_num = 12;
+    b.actions = vec![
+        Action::new("long forward", 1.2, 0.0, 0),
+        Action::new("short forward", 0.6, 0.0, 1),
+        Action::new("left turn", 0.0, 90.0, 2),
+        Action::new("right turn", 0.0, -90.0, 3),
+    ];
+    let start = pose(1.45, 2.05, 0.0);
+    let goal = pose(3.25, 2.05, 0.0);
+    let mut field = ValueIteratorLocal::new(b.actions.clone(), 1);
+    field.base.set_map_with_occupancy_grid(&b.grid, b.theta_cell_num, 0.0, 0.0, 0.0, 0);
+    field.base.set_goal(goal.x, goal.y, 0);
+    for (x, y, t) in [
+        (4, 6, 0),
+        (6, 6, 0),
+        (8, 6, 0),
+        (4, 6, 3),
+        (4, 8, 3),
+        (4, 8, 0),
+        (8, 8, 0),
+        (10, 8, 0),
+        (10, 8, 9),
+        (10, 6, 9),
+    ] {
+        let i = usize::try_from(field.base.to_index(x, y, t)).expect("fixture cell");
+        field.base.states[i].total_cost = 10 << PROB_BASE_BIT;
+    }
+    for (x, action) in [(4, usize::from(wall_after_first_action)), (6, 0), (8, 1)] {
+        let i = usize::try_from(field.base.to_index(x, 6, 0)).expect("policy cell");
+        field.base.states[i].optimal_action = Some(action);
+    }
+    let terminal = usize::try_from(field.base.to_index(10, 6, 0)).expect("goal cell");
+    field.base.states[terminal].total_cost = 0;
+    field.base.states[terminal].final_state = true;
+    let mut core = PlannerCore::new(b, PlanConfig { scan_collision_radius: 0.3, ..cfg() });
+    core.cached = Some(CachedGoal {
+        goal_x: goal.x,
+        goal_y: goal.y,
+        goal_t_deg: 0,
+        field: Field::Dense(Box::new(field)),
+        partial: false,
+    });
+    (core, start, goal)
+}
+
+#[test]
+fn split_goal_plan_reroutes_a_successful_rollout_that_grazes_a_wall() {
+    let (mut core, start, goal) = grazing_rollout(false);
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("a clear detour exists");
+
+    assert!(path.iter().any(|p| p.y > 2.5), "plan took the direct line 0.25 m from the wall");
+    let last = path.last().expect("nonempty plan");
+    assert!((last.x - goal.x).hypot(last.y - goal.y) <= 0.3);
+}
+
+#[test]
+fn split_goal_plan_reconsiders_the_prefix_when_the_detour_must_start_earlier() {
+    let (mut core, start, goal) = grazing_rollout(true);
+
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("a clear detour exists");
+
+    assert!(
+        path.iter().any(|p| p.x < 1.5 && p.y > 2.5),
+        "the safe route must turn before reaching the wall"
+    );
+}
+
+#[test]
+fn split_goal_plan_recovers_when_the_policy_runs_out_of_actions() {
+    let (mut core, start, goal) = grazing_rollout(false);
+    let Some(CachedGoal { field: Field::Dense(field), .. }) = core.cached.as_mut() else {
+        panic!("the fixture supplies a dense policy");
+    };
+    let missing = usize::try_from(field.base.to_index(8, 6, 0)).expect("policy cell");
+    field.base.states[missing].optimal_action = None;
+
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("a safe branch exists");
+
+    let last = path.last().expect("nonempty plan");
+    assert!((last.x - goal.x).hypot(last.y - goal.y) <= 0.3);
+    assert!(path.iter().any(|p| p.y > 2.5), "plan must use the clear alternate branch");
+}
+
+#[test]
+fn split_goal_follow_turns_away_when_a_forward_action_grazes_a_wall_without_scan_hits() {
+    let (mut core, start, _) = grazing_rollout(false);
+    core.set_window(start);
+
+    let action = core.decide_tick(start);
+
+    assert!(
+        matches!(action, Decision::Action { id: Some(2), .. }),
+        "expected an in-place turn away from the wall, got {action:?}"
+    );
+}
+
+#[test]
+fn split_goal_greedy_turns_toward_a_reachable_forward_exit() {
+    let (mut core, start, _) = grazing_rollout(false);
+    let Some(CachedGoal { field: Field::Dense(field), .. }) = core.cached.as_mut() else {
+        panic!("the fixture supplies a dense policy");
+    };
+    let start_cell = usize::try_from(field.base.to_index(4, 6, 0)).expect("start cell");
+    let exit_cell = usize::try_from(field.base.to_index(4, 8, 3)).expect("north exit");
+    field.base.states[start_cell].optimal_action = Some(3);
+    field.base.states[exit_cell].total_cost = 3 << PROB_BASE_BIT;
+    core.set_window(start);
+
+    let action = core.decide_tick(start);
+
+    assert!(
+        matches!(action, Decision::Action { fw: 0.0, rot_deg, .. } if rot_deg > 0.0),
+        "turn toward the north exit, not the wall: {action:?}"
+    );
+}
+
+#[test]
+fn split_goal_greedy_uses_a_clear_forward_exit_instead_of_turning_in_place() {
+    let (mut core, start, _) = grazing_rollout(false);
+    core.build.grid.data[5 * 12 + 6] = 0;
+    let Some(CachedGoal { field: Field::Dense(field), .. }) = core.cached.as_mut() else {
+        panic!("the fixture supplies a dense policy");
+    };
+    let start_cell = usize::try_from(field.base.to_index(4, 6, 0)).expect("start cell");
+    let exit_cell = usize::try_from(field.base.to_index(8, 6, 0)).expect("forward exit");
+    field.base.states[start_cell].optimal_action = Some(3);
+    field.base.states[exit_cell].total_cost = 3 << PROB_BASE_BIT;
+    core.set_window(start);
+
+    let action = core.decide_tick(start);
+
+    assert!(
+        matches!(action, Decision::Action { fw, .. } if fw > 0.0),
+        "prefer the clear forward exit over turning in place: {action:?}"
+    );
+}
+
+#[test]
+fn split_goal_greedy_looks_ahead_when_blocked_forward_falls_back_to_a_turn() {
+    let (mut core, start, _) = grazing_rollout(false);
+    let Some(CachedGoal { field: Field::Dense(field), .. }) = core.cached.as_mut() else {
+        panic!("the fixture supplies a dense policy");
+    };
+    let turn_cell = usize::try_from(field.base.to_index(4, 6, 9)).expect("south turn");
+    let exit_cell = usize::try_from(field.base.to_index(4, 4, 9)).expect("south exit");
+    field.base.states[turn_cell].total_cost = 20 << PROB_BASE_BIT;
+    field.base.states[exit_cell].total_cost = 3 << PROB_BASE_BIT;
+    core.set_window(start);
+
+    let action = core.decide_tick(start);
+
+    assert!(
+        matches!(action, Decision::Action { id: Some(3), .. }),
+        "turn toward the safe forward exit after rejecting the blocked action: {action:?}"
+    );
+}
+
+#[test]
+fn circular_footprint_uses_euclidean_clearance_at_an_occupied_cell_corner() {
+    let mut b = build(12);
+    b.grid.resolution = 0.3;
+    b.grid.data[4 * 12 + 4] = 100;
+    let from = PathPose { x: 0.92, y: 0.96, yaw: 0.0 };
+
+    for (end_x, expected_clear) in [(0.97, true), (1.05, false)] {
+        let to = PathPose { x: end_x, ..from };
+        assert_eq!(
+            super::rollout_recovery::map_segment_free(&b.grid, from, to, 0.3),
+            expected_clear,
+            "the blocked square starts at (1.2, 1.2); segment ends at ({end_x}, 0.96)"
+        );
+    }
+}
+
 #[test]
 fn plan_recovery_checks_unprocessed_scan_at_its_observation_pose() {
     let (mut core, start, goal) = looping_plan(false);
@@ -195,6 +439,197 @@ fn compact_goal_with_only_goal_states_can_finish_in_place() {
     let mut core = PlannerCore::new(b, cfg_compact());
 
     assert!(core.plan(goal, goal, &AtomicBool::new(false)).is_ok());
+}
+
+#[test]
+fn compact_follow_does_not_report_arrival_from_an_occupied_cell_outside_goal_circle() {
+    let mut b = build(12);
+    b.grid.resolution = 0.3;
+    b.grid.data.fill(100);
+    b.grid.data[6 * 12 + 6] = 0;
+    b.goal_margin_radius = 0.3;
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let goal = pose(1.95, 1.95, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("goal cell has a seed");
+    let outside = pose(1.62, 1.95, 0.0);
+    core.set_window(outside);
+
+    assert_eq!(core.decide_tick(outside), Decision::NoAction);
+}
+
+#[test]
+fn compact_plans_to_a_grid_corner_with_a_one_cell_arrival_radius() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.6);
+    let start = pose(1.35, 2.38, 0.0);
+    let goal = pose(2.4, 2.4, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("plan to goal");
+
+    let last = path.last().expect("nonempty path");
+    assert!((last.x - goal.x).hypot(last.y - goal.y) <= 0.3, "{last:?}");
+}
+
+#[test]
+fn compact_plan_does_not_append_a_goal_inside_an_occupied_cell() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.grid.data[8 * 16 + 8] = 100;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.6);
+    let start = pose(2.12, 2.44, 0.0);
+    let goal = pose(2.45, 2.45, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let cancel = AtomicBool::new(false);
+    core.prepare_goal(goal, &cancel).expect("free planning seeds around the obstacle");
+
+    if let Ok((path, _)) = core.plan(start, goal, &cancel) {
+        assert!(
+            path.iter().all(|p| p.x < 2.4 || p.x >= 2.7 || p.y < 2.4 || p.y >= 2.7),
+            "the path enters the occupied goal cell"
+        );
+    }
+}
+
+#[test]
+fn compact_follow_does_not_confuse_a_planning_seed_with_arrival() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.6);
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let goal = pose(2.45, 2.45, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
+    let outside = pose(2.11, 2.44, 0.0);
+    core.set_window(outside);
+
+    assert_ne!(core.decide_tick(outside), Decision::Goal);
+}
+
+#[test]
+fn compact_follow_uses_a_near_action_to_cross_the_actual_arrival_boundary() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.6);
+    b.actions[0] = Action::new("cruise", 0.8, 0.0, 0).with_goal_exclusion(5.0);
+    b.actions.push(Action::new("approach", 0.25, 0.0, 6).with_goal_inclusion(5.0));
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let goal = pose(2.45, 2.45, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
+    let outside = pose(2.11, 2.44, 0.0);
+    core.set_window(outside);
+
+    match core.decide_tick(outside) {
+        Decision::Action { id: Some(6), fw, rot_deg } => {
+            let (x, y, yaw) = vi_lib::ctrl::unicycle_step(
+                outside.x, outside.y, outside.yaw_rad, fw, rot_deg.to_radians(), 0.2,
+            );
+            let inside = pose(x, y, yaw);
+            core.set_window(inside);
+            assert_eq!(core.decide_tick(inside), Decision::Goal);
+        }
+        other => panic!("expected the configured approach action, got {other:?}"),
+    }
+}
+
+#[test]
+fn compact_terminal_approach_stops_for_a_scan_hit_inside_the_swept_footprint() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.6);
+    b.actions = vec![Action::new("approach", 0.25, 0.0, 0).with_goal_inclusion(5.0)];
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let goal = pose(2.45, 2.45, 0.0);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
+    let outside = pose(2.11, 2.44, 0.0);
+    core.set_window(outside);
+    assert!(matches!(core.decide(outside), Decision::Action { id: Some(0), .. }));
+
+    core.observe_scan(&LaserScan { ranges: vec![0.31], ..LaserScan::default() }, outside);
+
+    assert_eq!(core.decide_tick(outside), Decision::NoAction);
+}
+
+#[test]
+fn compact_terminal_approach_enters_the_circle_before_finishing_the_heading() {
+    let mut b = build(16);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.3;
+    b.goal_plan_radius = Some(0.625);
+    b.goal_margin_theta = 20;
+    b.actions = vec![
+        Action::new("approach", 0.25, 0.0, 0).with_goal_inclusion(5.0),
+        Action::new("right", 0.0, -30.0, 1).with_goal_inclusion(5.0),
+        Action::new("left", 0.0, 30.0, 2).with_goal_inclusion(5.0),
+    ];
+    let mut core = PlannerCore::new(b, cfg_compact());
+    let goal = pose(2.336, 2.517, (-177.0_f64).to_radians());
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
+    let mut robot = pose(2.52988, 2.26337, 126.404_f64.to_radians());
+    for _ in 0..40 {
+        core.set_window(robot);
+        match core.decide_tick(robot) {
+            Decision::Goal => {
+                assert!((goal.x - robot.x).hypot(goal.y - robot.y) <= 0.3);
+                return;
+            }
+            Decision::Action { fw, rot_deg, .. } => {
+                let (x, y, yaw) = vi_lib::ctrl::unicycle_step(
+                    robot.x, robot.y, robot.yaw_rad, fw, rot_deg.to_radians(), 0.1,
+                );
+                robot = pose(x, y, yaw);
+            }
+            Decision::NoAction => panic!("approach stopped at {robot:?}"),
+        }
+    }
+    panic!("approach did not finish at {robot:?}");
+}
+
+#[test]
+fn compact_terminal_approach_turns_before_leaving_a_tangent_arrival_circle() {
+    let mut b = build(20);
+    b.grid.resolution = 0.3;
+    b.goal_margin_radius = 0.4;
+    b.goal_plan_radius = Some(1.05);
+    b.goal_margin_theta = 20;
+    b.actions = [
+        (0.8, 0.0), (0.8, -12.0), (0.8, 12.0), (0.0, -30.0), (0.0, 30.0),
+        (-0.25, 0.0), (0.25, 0.0), (0.25, -30.0), (0.25, 30.0), (0.35, 0.0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (fw, rot))| Action::new("approach", fw, rot, id as i32).with_goal_inclusion(5.0))
+    .collect();
+    let mut cfg = cfg_compact();
+    cfg.scan_collision_radius = 0.3;
+    cfg.dwa_tick_s = 0.05;
+    let mut core = PlannerCore::new(b, cfg);
+    // Translate the WP6 stop and goal together by whole 0.30 m grid cells.
+    let goal = pose(2.4883, 2.6943, (-40.0_f64).to_radians());
+    let mut robot = pose(goal.x + 0.323185895, goal.y - 0.265460348, -5.712440262);
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
+    for _ in 0..160 {
+        core.set_window(robot);
+        match core.decide_tick(robot) {
+            Decision::Goal => {
+                assert!((goal.x - robot.x).hypot(goal.y - robot.y) <= 0.4);
+                return;
+            }
+            Decision::Action { fw, rot_deg, .. } => {
+                let (x, y, yaw) = vi_lib::ctrl::unicycle_step(
+                    robot.x, robot.y, robot.yaw_rad, fw, rot_deg.to_radians(), 0.05,
+                );
+                robot = pose(x, y, yaw);
+            }
+            Decision::NoAction => panic!("terminal approach stopped at {robot:?}"),
+        }
+    }
+    panic!("terminal approach did not settle at {robot:?}");
 }
 
 #[test]

@@ -78,8 +78,7 @@ pub(super) fn make_controller(cfg: &PlanConfig, actions: &[Action]) -> Box<dyn F
 }
 
 /// 本家 `ViNode::decision` の `posToAction` 相当。現在セルに方策が無ければ同一 θ の
-/// 近傍 (チェビシェフ距離 `action_tolerance_cells` 以内) から最近傍の行動 /
-/// ゴールセルを借りる。
+/// 近傍 (チェビシェフ距離 `action_tolerance_cells` 以内) から最近傍の行動を借りる。
 pub struct GreedyController;
 
 impl FollowController for GreedyController {
@@ -93,7 +92,7 @@ impl FollowController for GreedyController {
         if is_final(vi, ix, iy, it) {
             return Decision::Goal;
         }
-        if let Some(d) = action_at(vi, ix, iy, it) {
+        if let Some(d) = action_at(vi, (ix, iy, it), (ix, iy)) {
             return d;
         }
 
@@ -105,12 +104,7 @@ impl FollowController for GreedyController {
                     continue;
                 }
                 let (nx, ny) = (ix + dx, iy + dy);
-                let cand = if is_final(vi, nx, ny, it) {
-                    Some(Decision::Goal)
-                } else {
-                    action_at(vi, nx, ny, it)
-                };
-                let Some(cand) = cand else { continue };
+                let Some(cand) = action_at(vi, (nx, ny, it), (ix, iy)) else { continue };
                 let d2 = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64);
                 if best.as_ref().map(|(bd, _)| d2 < *bd).unwrap_or(true) {
                     best = Some((d2, cand));

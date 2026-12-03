@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
-use crate::action::Action;
+use crate::action::{Action, GoalCellDistance};
 use crate::msg::{OccupancyGrid, Quaternion};
 use crate::params::{MAX_COST, PROB_BASE, PROB_BASE_BIT, RESOLUTION_T_BIT, RESOLUTION_XY_BIT};
 use crate::state::State;
@@ -255,6 +255,9 @@ impl ValueIterator {
 
     /// 本家 `actionCost`。
     pub fn action_cost(&self, s: &State, a: &Action) -> u64 {
+        if !a.available_at(self.goal_cell_distance().squared_at(s.ix, s.iy)) {
+            return MAX_COST;
+        }
         action_cost_raw(
             &self.states,
             a,
@@ -265,15 +268,23 @@ impl ValueIterator {
         )
     }
 
+    pub fn goal_cell_distance(&self) -> GoalCellDistance {
+        GoalCellDistance::new(
+            (self.map_origin_x, self.map_origin_y),
+            (self.goal_x, self.goal_y),
+            self.xy_resolution,
+        )
+    }
+
     /// Compute a Bellman update for a live policy without accepting unreached successors.
     pub fn bellman_update(&self, idx: usize) -> Option<(u64, Option<usize>)> {
+        let state = &self.states[idx];
         min_action_cost::<true>(
             &self.states,
             &self.actions,
             idx,
-            self.cell_num_x,
-            self.cell_num_y,
-            self.cell_num_t,
+            (self.cell_num_x, self.cell_num_y, self.cell_num_t),
+            self.goal_cell_distance().squared_at(state.ix, state.iy),
         )
     }
 
@@ -320,8 +331,8 @@ impl ValueIterator {
     /// 能動的再定位用の多目標版 `setGoal`: 世界座標点集合の周囲 `radius` [m]
     /// (セル中心距離) の free セルを**全 θ** で final_state にし、値を初期化する。
     /// 本家忠実版 (`set_goal` / `set_state_values`) はゴール 1 点 + 方位条件 —
-    /// こちらは再定位の行き先マーキング専用で、本家の角 2 点判定・θ 量子化 quirk
-    /// は再現しない。`goal_x/goal_y` は先頭の点を指す (rollout の終端表示用)。
+    /// こちらは再定位の行き先マーキング専用で、セル全体の距離判定や θ 量子化を
+    /// 行わない。`goal_x/goal_y` は先頭の点を指す (rollout の終端表示用)。
     pub fn set_goal_region(&mut self, points: &[(f64, f64)], radius: f64) {
         self.goal_x = points.first().map_or(0.0, |p| p.0);
         self.goal_y = points.first().map_or(0.0, |p| p.1);
@@ -534,14 +545,11 @@ pub(crate) fn compute_theta_transitions(
     out
 }
 
-/// 本家 `setStateValues` の距離判定。セルの左下角 `(x0, y0)` と右上角がともにゴールから
-/// 半径内 (`r2` は半径の 2 乗)。
+/// セル全体がゴールから半径内か判定する (`r2` は半径の 2 乗)。
 pub(crate) fn final_xy(x0: f64, y0: f64, xy_res: f64, gx: f64, gy: f64, r2: f64) -> bool {
-    let r0 = (x0 - gx) * (x0 - gx) + (y0 - gy) * (y0 - gy);
-    let x1 = x0 + xy_res;
-    let y1 = y0 + xy_res;
-    let r1 = (x1 - gx) * (x1 - gx) + (y1 - gy) * (y1 - gy);
-    r0 < r2 && r1 < r2
+    let dx = (x0 - gx).abs().max((x0 + xy_res - gx).abs());
+    let dy = (y0 - gy).abs().max((y0 + xy_res - gy).abs());
+    dx * dx + dy * dy < r2
 }
 
 /// 本家 `setStateValues` の向き判定 (t0/t1 は f64→i32 切り捨て)。`gt` は [0,360)。
@@ -723,9 +731,8 @@ pub(crate) fn min_action_cost<const REJECT_UNREACHED: bool>(
     states: &[State],
     actions: &[Action],
     idx: usize,
-    cell_num_x: i32,
-    cell_num_y: i32,
-    cell_num_t: i32,
+    (cell_num_x, cell_num_y, cell_num_t): (i32, i32, i32),
+    goal_distance_squared: f64,
 ) -> Option<(u64, Option<usize>)> {
     if !states[idx].free || states[idx].final_state {
         return None;
@@ -734,6 +741,9 @@ pub(crate) fn min_action_cost<const REJECT_UNREACHED: bool>(
     let mut min_action: Option<usize> = None;
     let s = &states[idx];
     for (ai, a) in actions.iter().enumerate() {
+        if REJECT_UNREACHED && !a.available_at(goal_distance_squared) {
+            continue;
+        }
         let c = action_cost::<REJECT_UNREACHED>(states, a, s, cell_num_x, cell_num_y, cell_num_t);
         if c < min_cost {
             min_cost = c;
@@ -751,7 +761,8 @@ pub(crate) fn value_iteration_raw(
     cell_num_y: i32,
     cell_num_t: i32,
 ) -> u64 {
-    let update = min_action_cost::<false>(states, actions, idx, cell_num_x, cell_num_y, cell_num_t);
+    let update =
+        min_action_cost::<false>(states, actions, idx, (cell_num_x, cell_num_y, cell_num_t), 0.0);
     apply_bellman_update(&mut states[idx], update)
 }
 

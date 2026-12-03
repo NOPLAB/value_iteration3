@@ -66,7 +66,9 @@ impl PlannerCore {
                 || !self.local().is_some_and(|local| {
                     let vi = &local.base;
                     let (x, y, t) = vi_lib::planner::pose_to_cell(vi, pose.x, pose.y, pose.yaw_rad);
-                    super::is_final(vi, x, y, t) || super::action_at(vi, x, y, t).is_some()
+                    self.is_terminal_cell(vi, x, y)
+                        || super::is_final(vi, x, y, t)
+                        || super::action_at(vi, (x, y, t), (x, y)).is_some()
                 })
         })
     }

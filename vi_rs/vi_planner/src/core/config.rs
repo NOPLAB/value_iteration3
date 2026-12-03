@@ -13,6 +13,8 @@ pub struct BuildParams {
     pub map_penalty_radius: f64,
     pub map_penalty: f64,
     pub goal_margin_radius: f64,
+    /// Optional separate seed radius; it does not change the radius for arrival.
+    pub goal_plan_radius: Option<f64>,
     pub goal_margin_theta: i32,
     /// 追従のローカルウィンドウ半径 [m] (本家 `ValueIteratorLocal` は 1.0 固定)。
     /// `local_shape.range_m` と同じ値 — compact パッチの寸法計算が読む。
@@ -32,6 +34,10 @@ pub struct BuildParams {
 impl BuildParams {
     pub(super) fn static_penalty(&self, index: usize) -> u64 {
         self.static_costmap.as_ref().map_or(0, |costmap| costmap.extra(index))
+    }
+
+    pub(super) fn planning_radius(&self) -> f64 {
+        self.goal_plan_radius.unwrap_or(self.goal_margin_radius)
     }
 }
 

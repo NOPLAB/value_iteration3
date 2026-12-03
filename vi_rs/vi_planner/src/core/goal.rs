@@ -256,7 +256,8 @@ impl PlannerCore {
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
-        if !r.reached_goal() && self.discard_partial() {
+        let mut blocked_at = self.blocked_rollout_at(start, &r);
+        if (!r.reached_goal() || blocked_at.is_some()) && self.discard_partial() {
             eprintln!(
                 "vi_planner: the not-yet-finished value function (early_start) does not roll out \
                  from ({:.2}, {:.2}): {:?} — solving this goal to convergence instead",
@@ -267,28 +268,43 @@ impl PlannerCore {
             // 時間はあるので、失う仕事より繰り返す失敗のほうが高い)。
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
+            blocked_at = self.blocked_rollout_at(start, &r);
         }
-        let enters_no_entry = self.has_no_entry() && {
-            let start = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
-            std::iter::once(start).chain(r.poses.iter().copied())
-                .zip(r.poses.iter().copied())
-                .any(|(from, to)| !self.permits_segment(from, to))
-        };
-        if r.status == RolloutStatus::LoopDetected || enters_no_entry {
-            let pending = pending_scan().map(|(scan, pose)| {
+        let split_goal = self.build.goal_plan_radius.is_some();
+        let pending = if r.status == RolloutStatus::LoopDetected || blocked_at.is_some() || split_goal {
+            pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
                 collision.observe(&scan, pose);
                 collision
-            });
-            let collision = pending.as_ref().unwrap_or(&self.scan_collision);
-            if let Some(poses) = self.recover_rollout(start, &r.poses, cancel, collision)? {
-                r = Rollout { poses, status: RolloutStatus::ReachedGoal };
-            } else if enters_no_entry {
+            })
+        } else {
+            None
+        };
+        let collision = pending.as_ref().unwrap_or(&self.scan_collision);
+        let missing_action = split_goal && r.status == RolloutStatus::NoAction;
+        if r.status == RolloutStatus::LoopDetected || blocked_at.is_some() || missing_action {
+            let tried = blocked_at.map_or(r.poses.as_slice(), |i| &r.poses[..=i]);
+            let mut recovered = self.recover_rollout(start, tried, cancel, collision)?;
+            // The usable prefix can still lead to a pose with no safe exit.
+            if recovered.is_none()
+                && (blocked_at.is_some_and(|i| i > 1) || (missing_action && tried.len() > 1))
+            {
+                recovered = self.recover_rollout(start, &[], cancel, collision)?;
+            }
+            if let Some(poses) = recovered {
+                r = Rollout {
+                    poses,
+                    status: RolloutStatus::ReachedGoal,
+                };
+            } else if blocked_at.is_some() {
                 return Err(PlanError::Rollout(RolloutStatus::NoAction));
             }
         }
         if !r.reached_goal() {
             return Err(PlanError::Rollout(r.status));
+        }
+        if split_goal && !self.extend_terminal_path(&mut r.poses, collision, cancel)? {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
         }
         let poses = if self.cfg.path_spacing > 0.0 {
             densify(&r.poses, self.cfg.path_spacing)
@@ -305,6 +321,31 @@ impl PlannerCore {
                 poses: poses.len(),
             },
         ))
+    }
+
+    fn blocked_rollout_at(&self, start: PoseView, rollout: &Rollout) -> Option<usize> {
+        let check_map = self.build.goal_plan_radius.is_some() && rollout.reached_goal();
+        if !check_map && !self.has_no_entry() {
+            return None;
+        }
+        // The nominal-goal chord is replaced by the checked terminal approach.
+        let count = rollout.poses.len().saturating_sub(usize::from(check_map));
+        let mut from = PathPose {
+            x: start.x,
+            y: start.y,
+            yaw: start.yaw_rad,
+        };
+        rollout.poses[..count].iter().position(|&to| {
+            let free = self.permits_segment(from, to)
+                && (!check_map || super::rollout_recovery::map_segment_free(
+                    &self.build.grid,
+                    from,
+                    to,
+                    self.cfg.scan_collision_radius,
+                ));
+            from = to;
+            !free
+        })
     }
 
     /// いま載っている場の貪欲ロールアウト。ゴール未設定なら `NoAction`。
