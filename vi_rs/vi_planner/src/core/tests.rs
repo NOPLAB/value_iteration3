@@ -399,7 +399,7 @@ fn plan_recovery_checks_unprocessed_scan_at_its_observation_pose() {
     let cancel = AtomicBool::new(false);
     let scan = LaserScan { ranges: vec![1.0], ..LaserScan::default() };
     let observed_at = pose(2.32, 1.05, std::f64::consts::FRAC_PI_2);
-    let result = core.plan_with_recovery_scan(start, goal, &cancel, &mut |_| {}, || {
+    let result = core.plan_with_recovery_scan(start, goal, PlanEndpoint::ArrivalRegion, &cancel, &mut |_| {}, || {
         Some((scan, observed_at))
     });
     assert!(matches!(result, Err(PlanError::Rollout(RolloutStatus::LoopDetected))));

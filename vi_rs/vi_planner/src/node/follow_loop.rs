@@ -190,9 +190,14 @@ pub fn run_follow(
         if let Some(pp) = plan_pub {
             let from = latest_pose.get();
             if let Some(from) = from {
-                match core.plan_with_recovery_scan(from, goal, cancel, &mut |_| {}, || {
-                    lock(scan_queue).latest_posed()
-                }) {
+                match core.plan_with_recovery_scan(
+                    from,
+                    goal,
+                    vi_planner::core::PlanEndpoint::ArrivalRegion,
+                    cancel,
+                    &mut |_| {},
+                    || lock(scan_queue).latest_posed(),
+                ) {
                     Ok((poses, _)) => {
                         let stamp = pp.clock.now().to_sec_nanosec().unwrap_or((0, 0));
                         let _ =

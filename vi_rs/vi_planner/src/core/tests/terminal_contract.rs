@@ -18,7 +18,7 @@ fn nominal_split_plan_rejects_a_queued_scan_hit_overlapping_its_start() {
     core.plan(start, goal, &cancel).expect("the map-only plan must be usable");
 
     let scan = LaserScan { ranges: vec![0.15], ..LaserScan::default() };
-    let result = core.plan_with_recovery_scan(start, goal, &cancel, &mut |_| {}, || {
+    let result = core.plan_with_recovery_scan(start, goal, PlanEndpoint::ArrivalRegion, &cancel, &mut |_| {}, || {
         Some((scan, start))
     });
 

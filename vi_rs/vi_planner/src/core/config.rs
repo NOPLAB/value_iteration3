@@ -184,6 +184,15 @@ pub struct SolveStats {
     pub partial: bool,
 }
 
+/// Where the caller needs its published path to end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlanEndpoint {
+    /// Standalone visualization may end anywhere in the safe arrival region.
+    ArrivalRegion,
+    /// `FollowPath` receives only the path and interprets its last pose as the goal.
+    RequestedPose,
+}
+
 /// 1 回の plan の統計 (ログ/Feedback 用)。
 #[derive(Clone, Copy, Debug)]
 pub struct PlanStats {

@@ -252,7 +252,7 @@ impl PlannerCore {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
-        self.plan_with_recovery_scan(start, goal, cancel, on_chunk, || None)
+        self.plan_with_recovery_scan(start, goal, PlanEndpoint::ArrivalRegion, cancel, on_chunk, || None)
     }
 
     /// Use the latest queued, posed scan for split-goal plans and for recovery.
@@ -260,6 +260,7 @@ impl PlannerCore {
         &mut self,
         start: PoseView,
         goal: PoseView,
+        endpoint: PlanEndpoint,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
         pending_scan: impl FnOnce() -> Option<(LaserScan, PoseView)>,
@@ -319,6 +320,16 @@ impl PlannerCore {
         if split_goal && !self.extend_terminal_path(&mut r.poses, collision, cancel)? {
             return Err(PlanError::Rollout(RolloutStatus::NoAction));
         }
+        if split_goal && endpoint == PlanEndpoint::RequestedPose {
+            // FollowPath has no separate requested-goal field. Return the requested
+            // pose only if the final connector is clear in the same snapshot.
+            let target = PathPose { x: goal.x, y: goal.y, yaw: goal.yaw_rad };
+            let from = r.poses.last().copied().ok_or(PlanError::Rollout(RolloutStatus::NoAction))?;
+            if !self.plan_segment_clear(from, target, Some(collision)) {
+                return Err(PlanError::Rollout(RolloutStatus::NoAction));
+            }
+            r.poses.push(target);
+        }
         let poses = if self.cfg.path_spacing > 0.0 {
             densify(&r.poses, self.cfg.path_spacing)
         } else {
@@ -353,12 +364,12 @@ impl PlannerCore {
             y: start.y,
             yaw: start.yaw_rad,
         };
-        let radius = self.cfg.scan_collision_radius;
         rollout.poses[..count].iter().position(|&to| {
-            let free = self.permits_segment(from, to)
-                && (!check_map
-                    || (super::rollout_recovery::map_segment_free(&self.build.grid, from, to, radius)
-                        && !collision.is_some_and(|scan| scan.blocks_segment(from, to, radius))));
+            let free = if check_map {
+                self.plan_segment_clear(from, to, collision)
+            } else {
+                self.permits_segment(from, to)
+            };
             from = to;
             !free
         })

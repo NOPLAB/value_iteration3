@@ -187,12 +187,21 @@ impl<'a> Search<'a> {
     }
 
     fn segment_free(&self, from: PathPose, to: PathPose) -> bool {
-        if !self.core.permits_segment(from, to) {
-            return false;
-        }
-        let radius = self.core.cfg.scan_collision_radius.max(0.0);
-        map_segment_free(&self.core.build.grid, from, to, radius)
-            && !self.collision.blocks_segment(from, to, radius)
+        self.core.plan_segment_clear(from, to, Some(self.collision))
+    }
+}
+
+impl PlannerCore {
+    pub(super) fn plan_segment_clear(
+        &self,
+        from: PathPose,
+        to: PathPose,
+        collision: Option<&ScanCollision>,
+    ) -> bool {
+        let radius = self.cfg.scan_collision_radius.max(0.0);
+        self.permits_segment(from, to)
+            && map_segment_free(&self.build.grid, from, to, radius)
+            && !collision.is_some_and(|scan| scan.blocks_segment(from, to, radius))
     }
 }
 

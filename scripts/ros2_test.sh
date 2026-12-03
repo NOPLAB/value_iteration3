@@ -32,5 +32,6 @@ cargo test --lib
 
 # Exercise the ROS action loop as well as the rclrs-free core.
 python3 "$REPO_ROOT/scripts/ros2_follow_wait_test.py"
+python3 "$REPO_ROOT/scripts/ros2_plan_follow_test.py"
 python3 "$REPO_ROOT/scripts/ros2_boundary_recovery_test.py"
 python3 "$REPO_ROOT/scripts/ros2_costmap_test.py"

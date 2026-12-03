@@ -59,7 +59,9 @@ mod value_grid;
 mod tests;
 
 pub use boundary_recovery::{RecoveryDrive, RecoveryScan};
-pub use config::{BuildParams, Decision, PlanConfig, PlanError, PlanStats, SinkDir, SinkGen, SolveStats};
+pub use config::{
+    BuildParams, Decision, PlanConfig, PlanEndpoint, PlanError, PlanStats, SinkDir, SinkGen, SolveStats,
+};
 pub use follow::{DwaController, FollowController, FollowKind, GreedyController, MppiController};
 pub use global::{GlobalJob, LocalJob};
 // 自己位置推定は 2 系統が併存する (アルゴリズムは vi_lib、配線はノードの分担):
