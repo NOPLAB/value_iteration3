@@ -45,6 +45,7 @@ mod config;
 mod goal;
 mod local;
 mod local_escape;
+mod path_guide;
 mod propagation;
 mod rollout_recovery;
 mod solve;
@@ -64,6 +65,7 @@ pub use config::{
 };
 pub use follow::{DwaController, FollowController, FollowKind, GreedyController, MppiController};
 pub use global::{GlobalJob, LocalJob};
+pub use path_guide::PathGuide;
 // 自己位置推定は 2 系統が併存する (アルゴリズムは vi_lib、配線はノードの分担):
 //   - 窓つき: vi_lib::localize の `Localizer` トレイト (external / grid / adaptive)。
 //   - 全地図: vi_lib::belief の `Belief` (belief / viterbi)。窓もレベル機構も無い。

@@ -17,7 +17,7 @@ use vi_lib::bridge::PoseView;
 
 use vi_planner::core::{
     lock, mode_count, quality_shift, spread_m, try_lock, try_lock_until, value_grid_on,
-    weighted_modes, Decision, PlanError,
+    weighted_modes, Decision, PathGuide, PlanError,
 };
 
 use super::boundary_recovery::Attempt;
@@ -123,6 +123,7 @@ pub fn run_follow(
     let FollowCtx {
         core, latest_pose, localizer, scan_queue, recovery_scan, clock, cmd_pub, plan_pub, viz, tuning,
     } = *ctx;
+    let mut path_guide = None;
     // ── 1. 価値関数の用意 (広域側が既に解いていれば何もしない) ──
     let has_no_entry = {
         let mut core = core.lock().unwrap();
@@ -182,11 +183,8 @@ pub fn run_follow(
         // 表示用の経路を 1 本だけ出す (スタンドアロンのみ)。場は既に載っている
         // ので、ここは solve ではなくロールアウト 1 回。
         //
-        // **失敗しても走行には影響させない。** ロールアウトは貪欲降下なので、
-        // 値の起伏が 1 手の進捗より大きい地形で振動して `LoopDetected` になる
-        // ことがある (HINT を出す条件そのもの)。追従は方策を 1 手ずつ引くだけ
-        // なので、経路が引けなくても走れる。BT 構成ではこの失敗が
-        // `ComputePathToPose` の失敗 = ゴールの失敗だった。
+        // 経路が引けなければ従来の方策を使う。経路があれば、局所方策だけでは
+        // 向きを決め直してしまうカーブでも、経路に沿って安全な離散行動を選べる。
         if let Some(pp) = plan_pub {
             let from = latest_pose.get();
             if let Some(from) = from {
@@ -202,6 +200,7 @@ pub fn run_follow(
                         let stamp = pp.clock.now().to_sec_nanosec().unwrap_or((0, 0));
                         let _ =
                             pp.path_pub.publish(poses_to_path(&poses, &pp.frame_id, stamp));
+                        path_guide = Some(PathGuide::new(poses));
                     }
                     Err(e) => eprintln!(
                         "WARN: vi_planner: no path to draw ({e}) — following anyway \
@@ -490,7 +489,11 @@ pub fn run_follow(
                 // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
                 (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), None)
             } else {
-                (core.decide_tick(pose), None)
+                let decision = path_guide
+                    .as_mut()
+                    .and_then(|guide| guide.decide(&core, pose))
+                    .unwrap_or_else(|| core.decide_tick(pose));
+                (decision, None)
             };
             let decision = match decision {
                 Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {

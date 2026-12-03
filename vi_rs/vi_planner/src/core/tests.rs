@@ -681,6 +681,24 @@ fn greedy_finishes_a_one_second_action_unless_it_becomes_unsafe() {
 }
 
 #[test]
+fn path_guide_rechecks_scan_before_forward_motion() {
+    let mut b = build(120);
+    b.goal_plan_radius = Some(0.6);
+    let goal = pose(5.025, 2.025, 0.0);
+    let start = pose(1.025, 2.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg());
+    let (path, _) = core
+        .plan(start, goal, &AtomicBool::new(false))
+        .expect("a straight plan before the obstacle appears");
+    core.set_window(start);
+    let mut guide = PathGuide::new(path);
+    assert!(matches!(guide.decide(&core, start), Some(Decision::Action { fw, .. }) if fw > 0.0));
+
+    core.observe_scan(&LaserScan { ranges: vec![0.25], ..LaserScan::default() }, start);
+    assert!(!matches!(guide.decide(&core, start), Some(Decision::Action { fw, .. }) if fw > 0.0));
+}
+
+#[test]
 fn greedy_rejects_forward_motion_through_a_near_scan_hit() {
     let mut build = build(80);
     build.actions = vec![
