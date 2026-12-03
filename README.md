@@ -125,9 +125,10 @@ the footprint. This check is independent of `scan_penalty` and
 DWA, MPPI, or QMDP.
 
 With `goal_plan_radius` set, standalone greedy following can use its checked
-plan to choose among the configured actions on bends. It checks each candidate
-against the map and current scan. Near the goal, or if the plan cannot guide a
-safe action, following uses the usual policy. Nav2 `FollowPath` is unchanged.
+plan to choose among the configured actions at sharp reversals. It checks each
+candidate against the map and current scan. Other parts of the route, the
+approach to the goal, and cases without a safe guided action use the usual
+policy. Nav2 `FollowPath` is unchanged.
 
 ### Static costmap instead of an occupancy grid
 

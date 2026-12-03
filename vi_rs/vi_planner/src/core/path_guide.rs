@@ -6,12 +6,46 @@ use super::{pose_to_cell, Decision, FollowKind, PathPose, PlannerCore, PoseView}
 
 pub struct PathGuide {
     path: Vec<PathPose>,
+    distance_along_path: Vec<f64>,
+    bends: Vec<(f64, f64)>,
     cursor: usize,
 }
 
 impl PathGuide {
     pub fn new(path: Vec<PathPose>) -> Self {
-        Self { path, cursor: 0 }
+        let distance_along_path: Vec<_> = std::iter::once(0.0)
+            .chain(path.windows(2).scan(0.0, |distance, p| {
+                *distance += (p[1].x - p[0].x).hypot(p[1].y - p[0].y);
+                Some(*distance)
+            }))
+            .take(path.len())
+            .collect();
+        let mut bends: Vec<(f64, f64)> = Vec::new();
+        for (i, &s) in distance_along_path.iter().enumerate() {
+            let at = |meters| path.get(distance_along_path.partition_point(|&p| p < s + meters));
+            let (Some(in_end), Some(out_start), Some(out_end)) = (at(2.0), at(4.0), at(6.0)) else {
+                break;
+            };
+            let enter = (in_end.y - path[i].y).atan2(in_end.x - path[i].x);
+            let leave = (out_end.y - out_start.y).atan2(out_end.x - out_start.x);
+            let angle = leave - enter;
+            if angle.sin().atan2(angle.cos()).abs().to_degrees() < 105.0 {
+                continue;
+            }
+            let start = (s - 4.0).max(0.0);
+            let end = s + 10.0;
+            if let Some(previous) = bends.last_mut().filter(|(_, end)| *end >= start) {
+                previous.1 = end;
+            } else {
+                bends.push((start, end));
+            }
+        }
+        Self {
+            path,
+            distance_along_path,
+            bends,
+            cursor: 0,
+        }
     }
 
     fn target(&mut self, pose: PoseView) -> Option<PathPose> {
@@ -50,6 +84,9 @@ impl PathGuide {
     }
 
     pub fn decide(&mut self, core: &PlannerCore, pose: PoseView) -> Option<Decision> {
+        if self.bends.is_empty() {
+            return None;
+        }
         let goal_radius = core
             .build
             .goal_plan_radius?
@@ -64,6 +101,14 @@ impl PathGuide {
         }
         let vi = &core.local()?.base;
         let target = self.target(pose)?;
+        let s = self.distance_along_path[self.cursor];
+        if !self
+            .bends
+            .iter()
+            .any(|&(start, end)| start <= s && s <= end)
+        {
+            return None;
+        }
         let (ix, iy, _) = pose_to_cell(vi, pose.x, pose.y, pose.yaw_rad);
         let goal_distance = vi.goal_cell_distance().squared_at(ix, iy);
         let (_, action) = vi

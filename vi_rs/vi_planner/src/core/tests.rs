@@ -681,16 +681,36 @@ fn greedy_finishes_a_one_second_action_unless_it_becomes_unsafe() {
 }
 
 #[test]
+fn path_guide_leaves_a_straight_leg_to_the_policy() {
+    let mut b = build(120);
+    b.goal_plan_radius = Some(0.6);
+    let start = pose(1.025, 2.025, 0.0);
+    let goal = pose(5.025, 2.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg());
+    let (path, _) = core
+        .plan(start, goal, &AtomicBool::new(false))
+        .expect("a straight plan in the open");
+    core.set_window(start);
+
+    assert_eq!(PathGuide::new(path).decide(&core, start), None);
+}
+
+#[test]
 fn path_guide_rechecks_scan_before_forward_motion() {
     let mut b = build(120);
     b.goal_plan_radius = Some(0.6);
     let goal = pose(5.025, 2.025, 0.0);
     let start = pose(1.025, 2.025, 0.0);
     let mut core = PlannerCore::new(b, cfg());
-    let (path, _) = core
-        .plan(start, goal, &AtomicBool::new(false))
-        .expect("a straight plan before the obstacle appears");
+    core.prepare_goal(goal, &AtomicBool::new(false)).expect("a reachable goal");
     core.set_window(start);
+    let path = [
+        (1.025, 2.025), (3.025, 2.025), (4.025, 2.025), (4.025, 3.025),
+        (3.025, 3.025), (2.025, 3.025),
+    ]
+    .into_iter()
+    .map(|(x, y)| PathPose { x, y, yaw: 0.0 })
+    .collect();
     let mut guide = PathGuide::new(path);
     assert!(matches!(guide.decide(&core, start), Some(Decision::Action { fw, .. }) if fw > 0.0));
 
