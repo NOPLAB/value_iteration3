@@ -10,7 +10,24 @@ use crate::msg::{OccupancyGrid, Quaternion};
 use crate::params::{MAX_COST, PROB_BASE, PROB_BASE_BIT, RESOLUTION_T_BIT, RESOLUTION_XY_BIT};
 use crate::state::State;
 use crate::state_transition::StateTransition;
-use crate::solvers::original::SweepWorkerStatus;
+
+/// `ValueIterator` が保持する本家スイープワーカーの進捗。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepWorkerStatus {
+    pub finished: bool,
+    pub sweep_step: i32,
+    pub delta: f64,
+}
+
+impl Default for SweepWorkerStatus {
+    fn default() -> Self {
+        Self {
+            finished: false,
+            sweep_step: 0,
+            delta: MAX_COST as f64,
+        }
+    }
+}
 
 pub struct ValueIterator {
     pub states: Vec<State>,

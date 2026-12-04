@@ -33,6 +33,8 @@ use super::{displacement, Frontier2D};
 use crate::planner::{CompactPolicy, PolicyView};
 use crate::solvers::observe::{NullObserver, SolveFlow, SolveObserver, SolveProbe};
 
+pub use crate::planner::CompactSink;
+
 /// compact が per-state に読む情報の抽象源。O(total) の `states` 配列を常駐させる `SliceSource` と、
 /// マップから 2D の free/penalty（θ 非依存）＋ ゴール近傍の final 集合だけを保持する `MapSource` を
 /// 差し替えられる。`MapSource` は O(total) を持たないので、巨大マップでもメモリ床が O(nx·ny) になる。
@@ -324,7 +326,7 @@ struct Block {
 ///
 /// パディング済みフラット座標（`Geom`、`cp[it + (ix+mx)·nt + (iy+my)·row_stride]`）を
 /// `chunk = BLOCK_ROWS·row_stride` ごとの行ブロックへ分割。`blocks[b]` は frontier 到達時に
-/// `ensure_block` で states から遅延構築し、interior-final になったら `evict_block` で `None` に
+/// `ensure_block` で states から遅延構築し、周囲まで確定したら `evict_completed_near` で `None` に
 /// 落として解放する。ブロック単位 metadata（`n_eval`/`n_final`/`evicted`）は確保/退避をまたいで
 /// 残すため並列 Vec で保持する。gather は flat 索引を `(block, offset)` に分解して読む。
 pub(crate) struct BlockStore {
@@ -479,10 +481,29 @@ impl BlockStore {
         self.n_final[b] == self.n_eval[b]
     }
 
-    /// ブロック `b` を退避（cp/pen/eval/fin を解放）。metadata は近傍判定用に残す。
-    fn evict_block(&mut self, b: usize) {
-        self.blocks[b] = None;
-        self.evicted[b] = true;
+    /// この波で確定したブロックの近傍から、周囲まで確定済みの常駐ブロックを退避する。
+    /// 新たに退避可能なブロックは、今回確定した列から ±halo 以内に限られる。
+    fn evict_completed_near(&mut self, touched: &mut Vec<usize>, halo: usize) -> u64 {
+        touched.sort_unstable();
+        touched.dedup();
+        let nb = self.nblocks();
+        let mut candidates: Vec<_> = touched
+            .iter()
+            .flat_map(|&b| b.saturating_sub(halo)..=(b + halo).min(nb - 1))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut freed = 0;
+        for b in candidates {
+            if self.blocks[b].is_some()
+                && (b.saturating_sub(halo)..=(b + halo).min(nb - 1)).all(|k| self.block_full(k))
+            {
+                self.blocks[b] = None;
+                self.evicted[b] = true;
+                freed += 1;
+            }
+        }
+        freed
     }
 
     fn nblocks(&self) -> usize {
@@ -751,17 +772,6 @@ fn finalize_column(
     let base = orig_index(ix, iy, 0, nx, nt); // orig(it=0)
     sink.write_column(base, &buf_v, &buf_a);
     cnt
-}
-
-/// 確定出力（value, policy）の格納先を抽象化する sink。finalize 時に列単位で書き込み、
-/// write_back 時に orig 単位で読む。RAM 実装（`RamSink`）と、呼び出し側のディスク mmap 実装
-/// （`vi_bench::MmapSink`）を差し替えられる。これで出力の O(total) RAM をディスクへ外せる
-/// （巨大マップ対応）。vi_lib は依存軽量なので mmap 実装はここには置かない。
-pub trait CompactSink {
-    /// 連続 orig 範囲 `[base, base+values.len())` へ value/action を書く（列の全 θ を 1 回で）。
-    fn write_column(&mut self, base: usize, values: &[u64], actions: &[i32]);
-    /// orig セルの (value, action) を読む。action<0 は None。
-    fn read(&self, orig: usize) -> (u64, i32);
 }
 
 /// 既定の RAM 実装（2 本の `Vec`）。未書き込みセル（到達不能/パディング）は `(MAX_COST, -1)`。
@@ -1434,34 +1444,7 @@ fn solve_compact_core(
         }
         live.retain(|&i| !col_final[i]);
 
-        // ── 退避: finalize 列の近傍ブロック（±halo）のうち interior-final のものを解放。 ──
-        // ブロック b が新たに退避可能になるのは b±halo の最後の非 full ブロックが full 化した瞬間 =
-        // b±halo 内の列が finalize した波。その列の b_col は b±halo に入る ⟺ b は b_col±halo に入る
-        // ので、touched_blocks±halo を候補にすれば取りこぼさない（健全性は元の全走査と同一）。
-        if !touched_blocks.is_empty() {
-            let nb = store.nblocks();
-            touched_blocks.sort_unstable();
-            touched_blocks.dedup();
-            let mut cand: Vec<usize> = Vec::new();
-            for &b in &touched_blocks {
-                let lo = b.saturating_sub(halo_blocks);
-                let hi = (b + halo_blocks).min(nb - 1);
-                cand.extend(lo..=hi);
-            }
-            cand.sort_unstable();
-            cand.dedup();
-            for b in cand {
-                if store.evicted[b] || store.blocks[b].is_none() {
-                    continue; // 退避済み or 未確保（空/パディング）は対象外。
-                }
-                let lo = b.saturating_sub(halo_blocks);
-                let hi = (b + halo_blocks).min(nb - 1);
-                if (lo..=hi).all(|k| store.block_full(k)) {
-                    store.evict_block(b);
-                    freed_blocks += 1;
-                }
-            }
-        }
+        freed_blocks += store.evict_completed_near(&mut touched_blocks, halo_blocks);
 
         peak_resident_blocks = peak_resident_blocks.max(store.resident_blocks() as u64);
         peak_resident_block_bytes = peak_resident_block_bytes.max(store.resident_bytes());

@@ -1,28 +1,11 @@
-//! 本家 `SweepWorkerStatus` 忠実移植。
-//! 本家コンストラクタは `_finished=false; _sweep_step=0; _delta=max_cost_`。
+//! 本家スイープワーカーの進捗型の互換パス。
 
-use crate::params::MAX_COST;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SweepWorkerStatus {
-    pub finished: bool,
-    pub sweep_step: i32,
-    pub delta: f64,
-}
-
-impl Default for SweepWorkerStatus {
-    fn default() -> Self {
-        Self {
-            finished: false,
-            sweep_step: 0,
-            delta: MAX_COST as f64,
-        }
-    }
-}
+pub use crate::value_iterator::SweepWorkerStatus;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::MAX_COST;
 
     #[test]
     fn default_matches_original() {
