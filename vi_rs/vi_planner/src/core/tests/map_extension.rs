@@ -111,3 +111,32 @@ fn an_empty_extension_cannot_snap_a_start_out_of_unknown_space() {
         Err(PlanError::Rollout(RolloutStatus::NoAction))
     ));
 }
+
+#[test]
+fn a_returned_path_cannot_touch_a_prohibited_grid_vertex() {
+    for cell in [vi_lib::state::MAP_EXTENSION, 100] {
+        let mut b = build(40);
+        b.grid.resolution = CELL;
+        b.grid.data[20 * 40 + 20] = cell;
+        b.map_penalty_radius = 0.0;
+        b.goal_margin_radius = 1.5;
+        let mut core = PlannerCore::new(b, PlanConfig { map_extension: true, ..cfg_compact() });
+        let start = pose(4.96875, 5.03125, 0.0);
+        let goal = pose(5.03125, 4.96875, 0.0);
+        if let Ok((path, _)) = core.plan(start, goal, &AtomicBool::new(false)) {
+            assert!(path.iter().all(|p| !(5.0..5.25).contains(&p.x)
+                || !(5.0..5.25).contains(&p.y)));
+        }
+    }
+}
+
+#[test]
+fn a_forward_arc_can_leave_the_extension_but_cannot_reenter_it() {
+    let mut b = build(40);
+    b.grid.resolution = CELL;
+    b.grid.data[20 * 40 + 20] = vi_lib::state::MAP_EXTENSION;
+    let core = PlannerCore::new(b, PlanConfig { map_extension: true, ..cfg_compact() });
+    let start = pose(5.03, 5.001, (-5.0_f64).to_radians());
+    assert!(!core.permits_motion(start, 0.2, 20.0));
+    assert!(core.permits_motion(start, 0.2, -20.0));
+}

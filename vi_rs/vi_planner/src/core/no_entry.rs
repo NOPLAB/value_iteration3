@@ -18,7 +18,7 @@ impl PlannerCore {
             return false;
         }
         let rotation = rot_deg.to_radians();
-        self.permits_sweep(fw.abs(), rotation.abs(), |t| {
+        self.permits_sweep(fw.abs(), pose.yaw_rad, rotation, |t| {
             let (x, y, _) = unicycle_step(pose.x, pose.y, pose.yaw_rad, fw, rotation, t);
             (x, y)
         })
@@ -26,7 +26,7 @@ impl PlannerCore {
 
     pub(super) fn permits_segment(&self, start: PathPose, end: PathPose) -> bool {
         let (dx, dy) = (end.x - start.x, end.y - start.y);
-        self.permits_sweep(dx.hypot(dy), 0.0, |t| (start.x + dx * t, start.y + dy * t))
+        self.permits_sweep(dx.hypot(dy), 0.0, 0.0, |t| (start.x + dx * t, start.y + dy * t))
     }
 
     pub fn in_map_extension(&self, pose: PoseView) -> bool {
@@ -49,7 +49,8 @@ impl PlannerCore {
     fn permits_sweep(
         &self,
         length: f64,
-        angle: f64,
+        yaw: f64,
+        rotation: f64,
         center: impl Fn(f64) -> (f64, f64),
     ) -> bool {
         let layer = self
@@ -61,17 +62,51 @@ impl PlannerCore {
             return true;
         }
         let g = &self.build.grid;
-        if !angle.is_finite()
+        if !yaw.is_finite() || !rotation.is_finite()
             || !length.is_finite()
             || length > g.resolution * f64::from(g.width.max(g.height)) * 2.0
         {
             return false;
         }
         let steps = ((length / (0.5 * g.resolution)).ceil() as u32).max(1);
-        let mut previous = center(0.0);
-        let mut can_use_extension = self.map_cell(previous.0, previous.1) == Some(MAP_EXTENSION);
-        // Linear interpolation deviates from an arc by at most max |p''| dt²/8.
-        let chord_slack = length * angle / (8.0 * f64::from(steps).powi(2));
+        if self.cfg.map_extension {
+            use std::f64::consts::{FRAC_PI_2, TAU};
+            let curved = length > 0.0 && rotation.abs() >= 1e-9;
+            if curved && rotation.abs() > TAU {
+                return false;
+            }
+            let grid_center = |t| {
+                let (x, y) = center(t);
+                [(x - g.origin_x) / g.resolution, (y - g.origin_y) / g.resolution]
+            };
+            let mut from = 0.0;
+            let (x, y) = center(0.0);
+            let mut can_use_extension = match self.map_cell(x, y) {
+                Some(0) => false,
+                Some(MAP_EXTENSION) => true,
+                _ => return false,
+            };
+            // At each quadrant boundary one coordinate changes direction.
+            // Between those boundaries both coordinates are monotone.
+            let phase = (yaw * rotation.signum()).rem_euclid(FRAC_PI_2);
+            let mut extremum = (FRAC_PI_2 - phase) / rotation.abs();
+            for step in 1..=steps {
+                let end = f64::from(step) / f64::from(steps);
+                while curved && extremum < end {
+                    if !self.permits_monotone(
+                        &grid_center, from, extremum, true, &mut can_use_extension,
+                    ) {
+                        return false;
+                    }
+                    from = extremum;
+                    extremum += FRAC_PI_2 / rotation.abs();
+                }
+                if !self.permits_monotone(&grid_center, from, end, curved, &mut can_use_extension) {
+                    return false;
+                }
+                from = end;
+            }
+        }
         // The swept disk is contained in the union of sampled disks enlarged by
         // half a sample's arc length. This also catches cells touched between samples.
         let radius = self.cfg.scan_collision_radius.max(0.0) + length / (2.0 * f64::from(steps));
@@ -79,12 +114,6 @@ impl PlannerCore {
             let (x, y) = center(f64::from(step) / f64::from(steps));
             if !x.is_finite() || !y.is_finite() {
                 return false;
-            }
-            if self.cfg.map_extension {
-                if !self.permits_chord(previous, (x, y), chord_slack, &mut can_use_extension) {
-                    return false;
-                }
-                previous = (x, y);
             }
             let Some(layer) = layer else { return true };
             let x = (x - g.origin_x) / g.resolution;
@@ -110,73 +139,79 @@ impl PlannerCore {
         })
     }
 
-    fn permits_chord(
+    fn permits_monotone(
         &self,
-        (x0, y0): (f64, f64),
-        (x1, y1): (f64, f64),
-        slack: f64,
+        center: &impl Fn(f64) -> [f64; 2],
+        from: f64,
+        to: f64,
+        curved: bool,
         can_use_extension: &mut bool,
     ) -> bool {
-        let end_free = match self.map_cell(x1, y1) {
-            Some(0) => true,
-            Some(MAP_EXTENSION) if *can_use_extension => false,
-            _ => return false,
-        };
-        if x0 == x1 && y0 == y1 {
+        if from == to {
             return true;
         }
         let g = &self.build.grid;
-        let (x0, x1) = ((x0 - g.origin_x) / g.resolution, (x1 - g.origin_x) / g.resolution);
-        let (y0, y1) = ((y0 - g.origin_y) / g.resolution, (y1 - g.origin_y) / g.resolution);
-        let r = slack / g.resolution;
-        let (lx, hx) = (x0.min(x1) - r, x0.max(x1) + r);
-        let (ly, hy) = (y0.min(y1) - r, y0.max(y1) + r);
-        if lx < 0.0 || ly < 0.0 || hx >= f64::from(g.width) || hy >= f64::from(g.height) {
+        let a = center(from);
+        let b = center(to);
+        let lo = [a[0].min(b[0]).floor(), a[1].min(b[1]).floor()];
+        let hi = [a[0].max(b[0]).floor(), a[1].max(b[1]).floor()];
+        if a.into_iter().chain(b).any(|v| !v.is_finite())
+            || lo[0] < 0.0 || lo[1] < 0.0
+            || hi[0] >= f64::from(g.width) || hi[1] >= f64::from(g.height)
+        {
             return false;
         }
-        let mut first_free = 1.0_f64;
-        let mut last_extended = 0.0_f64;
-        for iy in ly.floor() as i32..=hy.floor() as i32 {
-            for ix in lx.floor() as i32..=hx.floor() as i32 {
-                let cell = g.data[(iy * g.width + ix) as usize];
-                let interval = |padding| {
-                    let mut hit = (0.0, 1.0);
-                    for (a, b, i) in [(x0, x1, ix), (y0, y1, iy)] {
-                        let lo = f64::from(i) - padding;
-                        let hi = f64::from(i + 1) + padding;
-                        if a == b {
-                            if a < lo || a >= hi {
-                                return None;
-                            }
-                        } else {
-                            let t0 = (lo - a) / (b - a);
-                            let t1 = (hi - a) / (b - a);
-                            hit.0 = f64::max(hit.0, t0.min(t1));
-                            hit.1 = f64::min(hit.1, t0.max(t1));
-                        }
-                    }
-                    (hit.0 < hit.1).then_some(hit)
-                };
-                if cell != 0 && (cell != MAP_EXTENSION || !*can_use_extension)
-                    && interval(r).is_some()
-                {
-                    return false;
+        let cell = |ix, iy| g.data[(iy * g.width + ix) as usize];
+        let mut first_free = f64::INFINITY;
+        let mut last_extended = f64::NEG_INFINITY;
+        let crossing = |axis: usize, line: f64| {
+            if line == a[axis] { return from; }
+            if line == b[axis] { return to; }
+            if !curved {
+                return from + (to - from) * ((line - a[axis]) / (b[axis] - a[axis]));
+            }
+            let increasing = b[axis] > a[axis];
+            let (mut low, mut high) = (from, to);
+            for _ in 0..56 {
+                let mid = (low + high) * 0.5;
+                if (center(mid)[axis] < line) == increasing {
+                    low = mid;
+                } else {
+                    high = mid;
                 }
-                if *can_use_extension {
-                    if let Some((first, last)) = interval(0.0) {
-                        if cell == 0 {
-                            first_free = first_free.min(first);
-                        } else if cell == MAP_EXTENSION {
-                            last_extended = last_extended.max(last);
-                        }
-                    }
+            }
+            (low + high) * 0.5
+        };
+        let axis_interval = |axis: usize, i: i32| {
+            let (low, high) = (f64::from(i), f64::from(i + 1));
+            if b[axis] >= a[axis] {
+                (if a[axis] < low { crossing(axis, low) } else { from },
+                 if b[axis] > high { crossing(axis, high) } else { to })
+            } else {
+                (if a[axis] > high { crossing(axis, high) } else { from },
+                 if b[axis] < low { crossing(axis, low) } else { to })
+            }
+        };
+        for iy in lo[1] as i32..=hi[1] as i32 {
+            for ix in lo[0] as i32..=hi[0] as i32 {
+                let (x_in, x_out) = axis_interval(0, ix);
+                let (y_in, y_out) = axis_interval(1, iy);
+                let (enter, exit) = (x_in.max(y_in), x_out.min(y_out));
+                // Keep single-point contacts, including a vertex emitted by densify.
+                if enter > exit + 8.0 * f64::EPSILON {
+                    continue;
+                }
+                match cell(ix, iy) {
+                    0 => first_free = first_free.min(enter),
+                    MAP_EXTENSION if *can_use_extension => last_extended = last_extended.max(exit),
+                    _ => return false,
                 }
             }
         }
         if first_free < last_extended {
             return false;
         }
-        *can_use_extension &= !end_free && first_free == 1.0;
+        *can_use_extension &= first_free.is_infinite();
         true
     }
 }
