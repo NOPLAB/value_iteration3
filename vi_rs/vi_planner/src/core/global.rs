@@ -54,7 +54,7 @@ impl PlannerCore {
             let (x0, x1, y0, y1) = r.interior_of(t, f.cell_num.0, f.cell_num.1);
             let p0 = (x0 - r.halo, y0 - r.halo);
             compact::hydrate_states(&mut r.vi, f, &self.build, self.penalty.as_ref(), p0);
-            let mut vi = geometry(&r.vi, r.vi.cell_num_x, r.vi.cell_num_y);
+            let mut vi = geometry(&r.vi, (r.vi.cell_num_x, r.vi.cell_num_y), (0, 0));
             vi.states = r.vi.states.clone();
             let cells = (y0..=y1)
                 .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
@@ -98,7 +98,7 @@ impl PlannerCore {
             y0 = (y0 - reach as i32).max(0);
             x1 = (x1 + reach as i32).min(base.cell_num_x - 1);
             y1 = (y1 + reach as i32).min(base.cell_num_y - 1);
-            let mut vi = geometry(base, x1 - x0 + 1, y1 - y0 + 1);
+            let mut vi = geometry(base, (x1 - x0 + 1, y1 - y0 + 1), (x0, y0));
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     for t in 0..base.cell_num_t {

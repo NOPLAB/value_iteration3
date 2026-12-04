@@ -7,6 +7,10 @@ impl PlannerCore {
     /// (広域側の計画要求が別ゴールで solve し直すとキャッシュが差し替わるため)。
     pub fn is_cached_goal(&self, goal: PoseView) -> bool {
         self.cache_matches(&goal, yaw_to_goal_theta_deg(goal.yaw_rad))
+            && (self.build.goal_plan_radius.is_none()
+                || self.cached.as_ref().is_some_and(|c| {
+                    super::terminal::angle_error(c.goal_yaw_rad, goal.yaw_rad) <= 1e-12
+                }))
     }
 
     pub(super) fn cache_matches(&self, goal: &PoseView, goal_t_deg: i32) -> bool {
@@ -92,12 +96,17 @@ impl PlannerCore {
         let mut stats =
             SolveStats { solved_now: false, iters: 0, adopted: false, partial: false };
 
-        if self.cache_matches(&goal, goal_t_deg) {
+        if let Some(cached) = self
+            .cached
+            .as_mut()
+            .filter(|c| goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), (goal.x, goal.y, goal_t_deg)))
+        {
+            cached.goal_yaw_rad = goal.yaw_rad;
+            stats.partial = cached.partial;
             // ここも注文の入口。BT は追従中も 1Hz で計画を投げ直すので、最初の
             // 1 回で注文できていなくても (並びがまだ届いていない等) 次の tick で
             // 拾える。同じ点の注文は 2 回目以降 no-op。
             self.request_next(goal);
-            stats.partial = self.cached.as_ref().is_some_and(|c| c.partial);
             return Ok(stats);
         }
 
@@ -140,9 +149,10 @@ impl PlannerCore {
             Some(c) if c.partial && cancel.load(Ordering::Relaxed) => {
                 return Err(PlanError::Cancelled);
             }
-            Some(c) => {
+            Some(mut c) => {
                 stats.adopted = true;
                 stats.partial = c.partial;
+                c.goal_yaw_rad = goal.yaw_rad;
                 c
             }
             None => {
@@ -155,6 +165,7 @@ impl PlannerCore {
                     goal_x: goal.x,
                     goal_y: goal.y,
                     goal_t_deg,
+                    goal_yaw_rad: goal.yaw_rad,
                     field,
                     partial: stats.partial,
                 }
@@ -241,14 +252,15 @@ impl PlannerCore {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
-        self.plan_with_recovery_scan(start, goal, cancel, on_chunk, || None)
+        self.plan_with_recovery_scan(start, goal, PlanEndpoint::ArrivalRegion, cancel, on_chunk, || None)
     }
 
-    /// Read the latest queued, posed scan only if recovery is needed, after solving.
+    /// Use the latest queued, posed scan for split-goal plans and for recovery.
     pub fn plan_with_recovery_scan(
         &mut self,
         start: PoseView,
         goal: PoseView,
+        endpoint: PlanEndpoint,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
         pending_scan: impl FnOnce() -> Option<(LaserScan, PoseView)>,
@@ -260,7 +272,10 @@ impl PlannerCore {
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
-        if !r.reached_goal() && self.discard_partial() {
+        if self.cached.as_ref().is_some_and(|c| c.partial)
+            && (!r.reached_goal() || self.blocked_rollout_at(start, &r, None).is_some())
+            && self.discard_partial()
+        {
             eprintln!(
                 "vi_planner: the not-yet-finished value function (early_start) does not roll out \
                  from ({:.2}, {:.2}): {:?} — solving this goal to convergence instead",
@@ -272,28 +287,59 @@ impl PlannerCore {
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
         }
+        let split_goal = self.build.goal_plan_radius.is_some();
         let path_is_permitted = |poses: &[PathPose]| {
             std::iter::once(origin).chain(poses.iter().copied())
                 .zip(poses.iter().copied())
                 .all(|(from, to)| self.permits_segment(from, to))
         };
-        let enters_no_entry =
-            (self.has_no_entry() || self.cfg.map_extension) && !path_is_permitted(&r.poses);
-        if r.status == RolloutStatus::LoopDetected || enters_no_entry {
-            let pending = pending_scan().map(|(scan, pose)| {
+        let pending = if r.status == RolloutStatus::LoopDetected
+            || self.has_no_entry() || self.cfg.map_extension || split_goal
+        {
+            pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
                 collision.observe(&scan, pose);
                 collision
-            });
-            let collision = pending.as_ref().unwrap_or(&self.scan_collision);
-            if let Some(poses) = self.recover_rollout(start, &r.poses, cancel, collision)? {
-                r = Rollout { poses, status: RolloutStatus::ReachedGoal };
-            } else if enters_no_entry {
+            })
+        } else {
+            None
+        };
+        let collision = pending.as_ref().unwrap_or(&self.scan_collision);
+        let blocked_at = self.blocked_rollout_at(start, &r, Some(collision));
+        let missing_action = split_goal && r.status == RolloutStatus::NoAction;
+        if r.status == RolloutStatus::LoopDetected || blocked_at.is_some() || missing_action {
+            let tried = blocked_at.map_or(r.poses.as_slice(), |i| &r.poses[..=i]);
+            let mut recovered = self.recover_rollout(start, tried, cancel, collision)?;
+            // The usable prefix can still lead to a pose with no safe exit.
+            if recovered.is_none()
+                && (blocked_at.is_some_and(|i| i > 1) || (missing_action && tried.len() > 1))
+            {
+                recovered = self.recover_rollout(start, &[], cancel, collision)?;
+            }
+            if let Some(poses) = recovered {
+                r = Rollout {
+                    poses,
+                    status: RolloutStatus::ReachedGoal,
+                };
+            } else if blocked_at.is_some() {
                 return Err(PlanError::Rollout(RolloutStatus::NoAction));
             }
         }
         if !r.reached_goal() {
             return Err(PlanError::Rollout(r.status));
+        }
+        if split_goal && !self.extend_terminal_path(&mut r.poses, collision, cancel)? {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
+        }
+        if split_goal && endpoint == PlanEndpoint::RequestedPose {
+            // FollowPath has no separate requested-goal field. Return the requested
+            // pose only if the final connector is clear in the same snapshot.
+            let target = PathPose { x: goal.x, y: goal.y, yaw: goal.yaw_rad };
+            let from = r.poses.last().copied().ok_or(PlanError::Rollout(RolloutStatus::NoAction))?;
+            if !self.plan_segment_clear(from, target, Some(collision)) {
+                return Err(PlanError::Rollout(RolloutStatus::NoAction));
+            }
+            r.poses.push(target);
         }
         let poses = if self.cfg.path_spacing > 0.0 {
             densify(&r.poses, self.cfg.path_spacing)
@@ -314,6 +360,34 @@ impl PlannerCore {
                 poses: poses.len(),
             },
         ))
+    }
+
+    fn blocked_rollout_at(
+        &self,
+        start: PoseView,
+        rollout: &Rollout,
+        collision: Option<&ScanCollision>,
+    ) -> Option<usize> {
+        let check_map = self.build.goal_plan_radius.is_some() && rollout.reached_goal();
+        if !check_map && !self.has_no_entry() && !self.cfg.map_extension {
+            return None;
+        }
+        // The nominal-goal chord is replaced by the checked terminal approach.
+        let count = rollout.poses.len().saturating_sub(usize::from(check_map));
+        let mut from = PathPose {
+            x: start.x,
+            y: start.y,
+            yaw: start.yaw_rad,
+        };
+        rollout.poses[..count].iter().position(|&to| {
+            let free = if check_map {
+                self.plan_segment_clear(from, to, collision)
+            } else {
+                self.permits_segment(from, to)
+            };
+            from = to;
+            !free
+        })
     }
 
     /// いま載っている場の貪欲ロールアウト。ゴール未設定なら `NoAction`。

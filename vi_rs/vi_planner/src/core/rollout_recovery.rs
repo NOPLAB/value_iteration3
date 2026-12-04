@@ -4,6 +4,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use vi_lib::action::GoalCellDistance;
+use vi_lib::ctrl::unicycle_step;
+use vi_lib::msg::OccupancyGrid;
 use vi_lib::params::{MAX_COST, PROB_BASE};
 use vi_lib::planner::{pose_to_cell_on, PathPose, PolicyView};
 use vi_lib::state::State;
@@ -57,6 +60,8 @@ impl<'a> Search<'a> {
         let anchor = prefix.last().copied().unwrap_or(start);
         let (x, y, theta) = self.policy.goal();
         let goal = PathPose { x, y, yaw: f64::from(theta).to_radians() };
+        let goal_cells =
+            GoalCellDistance::new(self.policy.map_origin(), (x, y), self.policy.xy_resolution());
         let mut seen = HashMap::from([(self.pose_key(anchor), 0)]);
         let mut queue = BinaryHeap::from([Reverse((0, 0))]);
         let mut nodes = vec![Node { pose: anchor, parent: None, steps: prefix.len(), cost: 0 }];
@@ -90,9 +95,13 @@ impl<'a> Search<'a> {
             }
 
             let (sin, cos) = pose.yaw.sin_cos();
+            let goal_distance_squared = goal_cells.squared_at(ix, iy);
             for action in &self.core.build.actions {
                 if nodes.len() >= MAX_NODES {
                     break;
+                }
+                if !action.available_at(goal_distance_squared) {
+                    continue;
                 }
                 let next = PathPose {
                     x: pose.x + action.delta_fw * cos,
@@ -178,45 +187,110 @@ impl<'a> Search<'a> {
     }
 
     fn segment_free(&self, from: PathPose, to: PathPose) -> bool {
-        if !self.core.permits_segment(from, to) {
-            return false;
-        }
-        let radius = self.core.cfg.scan_collision_radius.max(0.0);
-        let grid = &self.core.build.grid;
-        let res = grid.resolution;
-        let x0 = (from.x.min(to.x) - radius - grid.origin_x) / res;
-        let x1 = (from.x.max(to.x) + radius - grid.origin_x) / res;
-        let y0 = (from.y.min(to.y) - radius - grid.origin_y) / res;
-        let y1 = (from.y.max(to.y) + radius - grid.origin_y) / res;
-        if !(x0 >= 0.0 && y0 >= 0.0 && x1 < f64::from(grid.width) && y1 < f64::from(grid.height)) {
-            return false;
-        }
-        let xs = (x0.ceil() as i32 - 1).max(0)..=(x1.floor() as i32);
-        let ys = (y0.ceil() as i32 - 1).max(0)..=(y1.floor() as i32);
-        for y in ys {
-            let bottom = grid.origin_y + f64::from(y) * res;
-            for x in xs.clone() {
-                if grid.data[y as usize * grid.width as usize + x as usize] == 0 {
-                    continue;
-                }
-                let left = grid.origin_x + f64::from(x) * res;
-                // An expanded rectangle encloses the blocked cell plus a circular footprint.
-                if hits_rectangle(
-                    from,
-                    to,
-                    [(left - radius, left + res + radius), (bottom - radius, bottom + res + radius)],
-                ) {
-                    return false;
-                }
+        self.core.plan_segment_clear(from, to, Some(self.collision))
+    }
+}
+
+impl PlannerCore {
+    pub(super) fn plan_segment_clear(
+        &self,
+        from: PathPose,
+        to: PathPose,
+        collision: Option<&ScanCollision>,
+    ) -> bool {
+        let radius = self.cfg.scan_collision_radius.max(0.0);
+        self.permits_segment(from, to)
+            && map_segment_free(&self.build.grid, from, to, radius)
+            && !collision.is_some_and(|scan| scan.blocks_segment(from, to, radius))
+    }
+}
+
+pub(super) fn map_motion_free(
+    grid: &OccupancyGrid,
+    pose: PoseView,
+    (forward, rot_deg): (f64, f64),
+    radius: f64,
+) -> bool {
+    const ARC_STEPS: u32 = 4;
+    let mut from = PathPose { x: pose.x, y: pose.y, yaw: pose.yaw_rad };
+    let omega = rot_deg.to_radians();
+    let steps = if forward == 0.0 || omega == 0.0 { 1 } else { ARC_STEPS };
+    let dt = 1.0 / f64::from(steps);
+    // Each chord stays within max acceleration * dt² / 8 of the actual arc.
+    let swept_radius = radius + (forward * omega).abs() * dt * dt / 8.0;
+    (1..=steps).all(|i| {
+        let (x, y, yaw) =
+            unicycle_step(pose.x, pose.y, pose.yaw_rad, forward, omega, f64::from(i) * dt);
+        let to = PathPose { x, y, yaw };
+        let free = map_segment_free(grid, from, to, swept_radius);
+        from = to;
+        free
+    })
+}
+
+pub(super) fn map_segment_free(grid: &OccupancyGrid, from: PathPose, to: PathPose, radius: f64) -> bool {
+    let res = grid.resolution;
+    let x0 = (from.x.min(to.x) - radius - grid.origin_x) / res;
+    let x1 = (from.x.max(to.x) + radius - grid.origin_x) / res;
+    let y0 = (from.y.min(to.y) - radius - grid.origin_y) / res;
+    let y1 = (from.y.max(to.y) + radius - grid.origin_y) / res;
+    if !(x0 >= 0.0 && y0 >= 0.0 && x1 < f64::from(grid.width) && y1 < f64::from(grid.height)) {
+        return false;
+    }
+    let xs = (x0.ceil() as i32 - 1).max(0)..=(x1.floor() as i32);
+    let ys = (y0.ceil() as i32 - 1).max(0)..=(y1.floor() as i32);
+    for y in ys {
+        let bottom = grid.origin_y + f64::from(y) * res;
+        for x in xs.clone() {
+            if grid.data[y as usize * grid.width as usize + x as usize] == 0 {
+                continue;
+            }
+            let left = grid.origin_x + f64::from(x) * res;
+            if hits_rounded_cell(
+                from,
+                to,
+                [(left, left + res), (bottom, bottom + res)],
+                radius,
+            ) {
+                return false;
             }
         }
-        let dx = to.x - from.x;
-        let dy = to.y - from.y;
-        let along = PoseView { x: from.x, y: from.y, yaw_rad: dy.atan2(dx) };
-        radius == 0.0
-            || (!self.collision.overlaps(along, radius)
-                && !self.collision.blocks(along, dx.hypot(dy), 0.0, radius))
     }
+    true
+}
+
+fn hits_rounded_cell(
+    from: PathPose,
+    to: PathPose,
+    [(left, right), (bottom, top)]: [(f64, f64); 2],
+    radius: f64,
+) -> bool {
+    let expanded_x = (left - radius, right + radius);
+    let expanded_y = (bottom - radius, top + radius);
+    if !hits_rectangle(from, to, [expanded_x, expanded_y]) {
+        return false;
+    }
+    // The swept disk touches the cell iff the center segment crosses a side
+    // strip or comes within the radius of one of the four corners.
+    if hits_rectangle(from, to, [expanded_x, (bottom, top)])
+        || hits_rectangle(from, to, [(left, right), expanded_y])
+    {
+        return true;
+    }
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len_sq = dx * dx + dy * dy;
+    [(left, bottom), (left, top), (right, bottom), (right, top)]
+        .into_iter()
+        .any(|(x, y)| {
+            let (cx, cy) = (x - from.x, y - from.y);
+            let t = if len_sq == 0.0 {
+                0.0
+            } else {
+                ((cx * dx + cy * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let (ux, uy) = (cx - t * dx, cy - t * dy);
+            ux * ux + uy * uy <= radius * radius
+        })
 }
 
 fn hits_rectangle(from: PathPose, to: PathPose, axes: [(f64, f64); 2]) -> bool {

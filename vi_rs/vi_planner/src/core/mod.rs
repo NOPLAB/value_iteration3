@@ -43,6 +43,8 @@ mod compact;
 mod config;
 mod goal;
 mod local;
+mod local_escape;
+mod path_guide;
 mod propagation;
 mod rollout_recovery;
 mod solve;
@@ -51,13 +53,17 @@ mod global;
 mod prefetch;
 mod scan_collision;
 mod no_entry;
+mod terminal;
 mod value_grid;
 #[cfg(test)]
 mod tests;
 
-pub use config::{BuildParams, Decision, PlanConfig, PlanError, PlanStats, SinkDir, SinkGen, SolveStats};
+pub use config::{
+    BuildParams, Decision, PlanConfig, PlanEndpoint, PlanError, PlanStats, SinkDir, SinkGen, SolveStats,
+};
 pub use follow::{DwaController, FollowController, FollowKind, GreedyController, MppiController};
 pub use global::{GlobalJob, LocalJob};
+pub use path_guide::PathGuide;
 // 自己位置推定は 2 系統が併存する (アルゴリズムは vi_lib、配線はノードの分担):
 //   - 窓つき: vi_lib::localize の `Localizer` トレイト (external / grid / adaptive)。
 //   - 全地図: vi_lib::belief の `Belief` (belief / viterbi)。窓もレベル機構も無い。
@@ -152,6 +158,7 @@ struct CachedGoal {
     goal_x: f64,
     goal_y: f64,
     goal_t_deg: i32,
+    goal_yaw_rad: f64,
     field: Field,
     /// まだ解き終わっていない場か ([`PlanConfig::early_start`])。背景の解き切りが
     /// 不動点に達すると [`PlannerCore::mark_complete`] が降ろす。
@@ -313,7 +320,7 @@ pub struct PlannerCore {
     follow: Box<dyn FollowController>,
     scan_collision: ScanCollision,
     /// greedy が実行中の行動 id と、続けた tick 数 ([`Self::decide`])。
-    running_action: Mutex<Option<(usize, u32)>>,
+    running_action: Mutex<Option<(usize, u32, bool)>>,
 }
 
 /// 2 つのゴール `(x, y, θ[deg])` を「同じ」とみなせるか。キャッシュの再利用判定と
@@ -380,12 +387,19 @@ impl SolveObserver for SolveDirector<'_> {
 }
 
 /// `(ix, iy, it)` に方策があれば Decision::Action を返す (読み取り専用)。
-fn action_at(vi: &ValueIterator, ix: i32, iy: i32, it: i32) -> Option<Decision> {
+fn action_at(
+    vi: &ValueIterator,
+    (ix, iy, it): (i32, i32, i32),
+    (from_x, from_y): (i32, i32),
+) -> Option<Decision> {
     let id = optimal_action_at(vi, ix, iy, it);
     if id < 0 {
         return None;
     }
     let a = vi.actions.iter().find(|a| a.id == id)?;
+    if !a.available_at(vi.goal_cell_distance().squared_at(from_x, from_y)) {
+        return None;
+    }
     Some(Decision::Action { id: Some(id as usize), fw: a.delta_fw, rot_deg: a.delta_rot })
 }
 

@@ -83,22 +83,90 @@ pub struct PlanPub {
 
 pub use vi_lib::localize::Estimator as Loc;
 
+const SCAN_AGE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScanFreshness {
+    stamp: i64,
+    received: Instant,
+}
+
+impl ScanFreshness {
+    pub fn from_msg(msg: &sensor_msgs::msg::LaserScan, clock: &Clock) -> Option<Self> {
+        let stamp = &msg.header.stamp;
+        if stamp.nanosec >= 1_000_000_000 {
+            return None;
+        }
+        let stamp = i64::from(stamp.sec) * 1_000_000_000 + i64::from(stamp.nanosec);
+        Self::at_receipt(stamp, clock_ns(clock)?, Instant::now())
+    }
+
+    fn at_receipt(stamp: i64, now: i64, received: Instant) -> Option<Self> {
+        stamp_is_fresh(stamp, now).then_some(Self { stamp, received })
+    }
+
+    pub(super) fn is_fresh(self, clock: &Clock) -> bool {
+        clock_ns(clock).is_some_and(|now| self.is_fresh_at(now, Instant::now()))
+    }
+
+    fn is_fresh_at(self, now: i64, steady: Instant) -> bool {
+        steady.saturating_duration_since(self.received) < SCAN_AGE && stamp_is_fresh(self.stamp, now)
+    }
+}
+
+fn clock_ns(clock: &Clock) -> Option<i64> {
+    let (sec, nanos) = clock.now().to_sec_nanosec().ok()?;
+    Some(i64::from(sec) * 1_000_000_000 + i64::from(nanos))
+}
+
+fn stamp_is_fresh(stamp: i64, now: i64) -> bool {
+    stamp > 0 && now.checked_sub(stamp)
+        .and_then(|age| u64::try_from(age).ok())
+        .is_some_and(|age| Duration::from_nanos(age) < SCAN_AGE)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn a_future_scan_is_rejected_at_receipt() {
+        let now = Instant::now();
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(0, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 13_100_000_000, now).is_some());
+    }
+
+    #[test]
+    fn scan_expires_on_either_clock() {
+        let received = Instant::now();
+        let stamp = 10_000_000_000;
+        let scan = ScanFreshness::at_receipt(stamp, stamp, received).expect("fresh at receipt");
+        assert!(scan.is_fresh_at(stamp + 240_000_000, received + Duration::from_millis(240)));
+        assert!(!scan.is_fresh_at(stamp, received + Duration::from_millis(250)));
+        assert!(!scan.is_fresh_at(stamp + 250_000_000, received));
+    }
+}
+
 pub struct ScanObservation {
     pub scan: ViLaserScan,
     pub pose: Option<PoseView>,
-    pub stamp: Option<i64>,
+    pub freshness: Option<ScanFreshness>,
+    pub extension_frame: bool,
 }
 
 #[derive(Default)]
 pub struct ScanQueue {
     pending: Vec<ScanObservation>,
     latest_posed: Option<(ViLaserScan, PoseView)>,
-    latest_stamp: Option<i64>,
+    latest_extension_scan: Option<ScanFreshness>,
 }
 
 impl ScanQueue {
     pub fn push(&mut self, observation: ScanObservation) {
-        self.latest_stamp = observation.pose.and(observation.stamp);
+        self.latest_extension_scan = observation.freshness.filter(|_| {
+            observation.pose.is_some() && observation.extension_frame
+        });
         if let Some(pose) = observation.pose {
             self.latest_posed = Some((observation.scan.clone(), pose));
         }
@@ -116,15 +184,12 @@ impl ScanQueue {
         self.latest_posed.clone()
     }
 
-    pub fn latest_stamp(&self) -> Option<i64> {
-        self.latest_stamp
+    pub fn latest_extension_scan(&self) -> Option<ScanFreshness> {
+        self.latest_extension_scan
     }
 
-    pub fn latest_is_fresh(&self, clock: &Clock, observed: Option<i64>) -> bool {
-        let Ok((sec, nsec)) = clock.now().to_sec_nanosec() else { return false };
-        let now = i64::from(sec) * 1_000_000_000 + i64::from(nsec);
-        self.latest_stamp == observed && observed
-            .is_some_and(|stamp| stamp != 0 && (0..=250_000_000).contains(&(now - stamp)))
+    pub fn latest_extension_scan_is_fresh(&self, clock: &Clock, observed: Option<ScanFreshness>) -> bool {
+        self.latest_extension_scan == observed && observed.is_some_and(|scan| scan.is_fresh(clock))
     }
 }
 

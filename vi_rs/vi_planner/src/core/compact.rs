@@ -330,8 +330,8 @@ pub(super) fn new_patch(build: &BuildParams) -> Result<Patch, PlanError> {
         build.theta_cell_num,
         build.map_penalty_radius,
         build.map_penalty,
-        build.goal_margin_radius,
-        build.goal_margin_theta,
+        build.planning_radius(),
+        build.planning_theta(),
     );
     vi.set_local_shape(build.local_shape);
 
@@ -388,8 +388,8 @@ pub(super) fn new_repair(build: &BuildParams, reach: i32) -> Result<Repair, Plan
         build.theta_cell_num,
         build.map_penalty_radius,
         build.map_penalty,
-        build.goal_margin_radius,
-        build.goal_margin_theta,
+        build.planning_radius(),
+        build.planning_theta(),
     );
     // パッチと同じ幾何なので同じはずだが、halo が凍結境界として足りることは
     // タイル自身の遷移表でも確かめる (1 セル足りないと interior の縁だけが
@@ -648,8 +648,8 @@ impl PlannerCore {
             nt,
             self.build.map_penalty_radius,
             self.build.map_penalty,
-            self.build.goal_margin_radius,
-            self.build.goal_margin_theta,
+            self.build.planning_radius(),
+            self.build.planning_theta(),
             goal.x,
             goal.y,
             goal_t_deg,

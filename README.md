@@ -124,6 +124,14 @@ the footprint. This check is independent of `scan_penalty` and
 `scan_quality_gate`. It does not change the global plan and does not apply to
 DWA, MPPI, or QMDP.
 
+With `goal_plan_radius` set, standalone greedy following can use its checked
+plan to choose among the configured actions at sharp reversals. It checks each
+candidate against the map and current scan. Other parts of the route, the
+approach to the goal, and cases without a safe guided action use the usual
+policy. With a fresh scan, the standalone follower can also recover from
+repeated turns in place by taking a checked sequence that temporarily
+increases the value cost. Nav2 `FollowPath` is unchanged.
+
 ### Static costmap instead of an occupancy grid
 
 Set `costmap_topic: vi_costmap` and publish one `vi_costmap_msgs/msg/Costmap`

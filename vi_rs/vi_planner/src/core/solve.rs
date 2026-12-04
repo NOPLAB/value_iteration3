@@ -7,7 +7,7 @@ impl PlannerCore {
         let mut vi = ValueIteratorLocal::new(b.actions.clone(), 1);
         vi.set_map_with_occupancy_grid(
             &b.grid, b.theta_cell_num, b.map_penalty_radius, b.map_penalty,
-            b.goal_margin_radius, b.goal_margin_theta,
+            b.goal_margin_radius, b.planning_theta(),
         );
         if let Some(costmap) = &b.static_costmap {
             if costmap.has_no_entry() && self.cfg.sigma_margin_gain > 0.0 {
@@ -121,6 +121,7 @@ impl PlannerCore {
             goal_x: targets[0].0,
             goal_y: targets[0].1,
             goal_t_deg: 0,
+            goal_yaw_rad: 0.0,
             field: Field::Dense(Box::new(vi)),
             partial: false,
         });

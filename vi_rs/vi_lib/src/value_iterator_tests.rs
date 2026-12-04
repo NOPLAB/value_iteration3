@@ -390,6 +390,19 @@ fn set_state_values_pins_goal_cell() {
 }
 
 #[test]
+fn a_cell_extending_past_the_goal_radius_is_not_terminal() {
+    let map = OccupancyGrid { resolution: 0.20, ..free_grid(4, 4) };
+    let mut vi = ValueIterator::new(vec![Action::new("f", 0.3, 0.0, 0)], 1);
+    vi.set_map_with_occupancy_grid(&map, 60, 0.0, 0.0, 0.4, 20);
+
+    vi.set_goal(0.38, 0.02, 0);
+
+    // The checked diagonal is inside the circle, but the northwest corner is outside it.
+    let index = vi.to_index(0, 0, 0) as usize;
+    assert!(!vi.states[index].final_state);
+}
+
+#[test]
 fn make_value_function_map_wraps_to_i8() {
     let mut vi = ValueIterator::new(vec![Action::new("f", 0.3, 0.0, 0)], 1);
     let map = free_grid(2, 2);

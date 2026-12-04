@@ -16,7 +16,7 @@ use vi_lib::bridge::PoseView;
 
 use vi_planner::core::{
     lock, mode_count, quality_shift, spread_m, try_lock, try_lock_until, value_grid_on,
-    weighted_modes, Decision, PlanError,
+    weighted_modes, Decision, PathGuide, PlanError,
 };
 
 use super::handles::FollowCtx;
@@ -54,6 +54,9 @@ const QMDP_TOP_K: usize = 64;
 /// 同一ゴールのロールアウト (BT の 1Hz リプラン) や掃きスレッドとの競合なので
 /// 止めない。10 Hz なら 3 tick = 300 ms。
 const BUSY_TICKS_BEFORE_STOP: u32 = 3;
+
+const STALLED_TURN_TIME: Duration = Duration::from_secs(2);
+const TURN_TRANSLATION_M: f64 = 0.10;
 
 /// 能動的再定位中の近接停止 [m]。姿勢が無く local_penalty を置けないので、
 /// 生の最近接レンジで守る。
@@ -121,6 +124,7 @@ pub fn run_follow(
     let FollowCtx {
         core, latest_pose, localizer, scan_queue, clock, cmd_pub, plan_pub, viz, tuning,
     } = *ctx;
+    let mut path_guide = None;
     // ── 1. 価値関数の用意 (広域側が既に解いていれば何もしない) ──
     let has_no_entry = {
         let mut core = core.lock().unwrap();
@@ -180,21 +184,24 @@ pub fn run_follow(
         // 表示用の経路を 1 本だけ出す (スタンドアロンのみ)。場は既に載っている
         // ので、ここは solve ではなくロールアウト 1 回。
         //
-        // **失敗しても走行には影響させない。** ロールアウトは貪欲降下なので、
-        // 値の起伏が 1 手の進捗より大きい地形で振動して `LoopDetected` になる
-        // ことがある (HINT を出す条件そのもの)。追従は方策を 1 手ずつ引くだけ
-        // なので、経路が引けなくても走れる。BT 構成ではこの失敗が
-        // `ComputePathToPose` の失敗 = ゴールの失敗だった。
+        // 経路が引けなければ従来の方策を使う。経路があれば、局所方策だけでは
+        // 向きを決め直してしまうカーブでも、経路に沿って安全な離散行動を選べる。
         if let Some(pp) = plan_pub {
             let from = latest_pose.get();
             if let Some(from) = from {
-                match core.plan_with_recovery_scan(from, goal, cancel, &mut |_| {}, || {
-                    lock(scan_queue).latest_posed()
-                }) {
+                match core.plan_with_recovery_scan(
+                    from,
+                    goal,
+                    vi_planner::core::PlanEndpoint::ArrivalRegion,
+                    cancel,
+                    &mut |_| {},
+                    || lock(scan_queue).latest_posed(),
+                ) {
                     Ok((poses, _)) => {
                         let stamp = pp.clock.now().to_sec_nanosec().unwrap_or((0, 0));
                         let _ =
                             pp.path_pub.publish(poses_to_path(&poses, &pp.frame_id, stamp));
+                        path_guide = Some(PathGuide::new(poses));
                     }
                     Err(e) => eprintln!(
                         "WARN: vi_planner: no path to draw ({e}) — following anyway \
@@ -215,6 +222,8 @@ pub fn run_follow(
     let mut reloc_ticks = 0u32;
     // creep の回頭コミット (前 tick の回頭成分 — lost_creep の doc 参照)。
     let mut creep_rot = 0.0f64;
+    let mut turning: Option<(Instant, Instant, PoseView)> = None;
+    let mut collision_scan_freshness = None;
     loop {
         let tick_start = Instant::now();
         // cancel では止めない。BT は経路が更新されるたびに follow_path を送り直す
@@ -426,12 +435,12 @@ pub fn run_follow(
         // 捨てると、待っている間のスキャンが丸ごと失われる)。ビジーが続くと
         // キューは 10 件の上限に張り付き、次に取れた tick でまとめて注入される。
         // 衝突判定に使うヒットは、キューに保持した各スキャンの観測姿勢で投影する。
-        let (scans, scan_stamp) = {
+        let (scans, extension_scan) = {
             let mut queue = lock(scan_queue);
-            (queue.take_pending(), queue.latest_stamp())
+            (queue.take_pending(), queue.latest_extension_scan())
         };
 
-        let (decision, needs_scan, dist, window_grid) = {
+        let (decision, uphill, needs_scan, dist, window_grid) = {
             // 広域側が別ゴールを解いてキャッシュを差し替えていたら、その方策で
             // 走らせるわけにはいかない。既存のプリエンプトと同じ扱いで抜ける。
             if !core.is_cached_goal(goal) {
@@ -442,6 +451,9 @@ pub fn run_follow(
             core.set_window(pose);
             for observation in &scans {
                 core.observe_scan_gated_from(&observation.scan, pose, observation.pose, scan_shift);
+                if observation.pose.is_some() {
+                    collision_scan_freshness = observation.freshness;
+                }
             }
             // 自己位置が曖昧なほど壁際のマージンを広げる (文献 4·2·2)。注入の後に
             // 置く — 帯は地図の壁から起こすので、スキャンの塗り直しと打ち消し合わない。
@@ -463,11 +475,23 @@ pub fn run_follow(
             // なり follow_controller が一度も動かない (tb3 デモで実測、
             // `mode_count` の doc 参照)。
             let needs_scan = core.in_map_extension(pose);
-            let decision = if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
+            let (decision, uphill) = if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
                 // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
-                core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES))
+                (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), false)
             } else {
-                core.decide_tick(pose)
+                let stalled_turn = path_guide.is_some()
+                    && turning.is_some_and(|(since, previous, anchor)| {
+                        tick_start.duration_since(previous) <= 2 * period
+                            && tick_start.duration_since(since) >= STALLED_TURN_TIME
+                            && (pose.x - anchor.x).hypot(pose.y - anchor.y) < TURN_TRANSLATION_M
+                    });
+                let fresh_scan = path_guide.is_some()
+                    && collision_scan_freshness.is_some_and(|scan| scan.is_fresh(clock));
+                path_guide
+                    .as_mut()
+                    .and_then(|guide| guide.decide(&core, pose))
+                    .map_or_else(|| core.decide_tick_with_turn_recovery(pose, stalled_turn, fresh_scan),
+                        |guided| (guided, false))
             };
             let decision = match decision {
                 Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {
@@ -475,7 +499,7 @@ pub fn run_follow(
                 }
                 safe => safe,
             };
-            (decision, needs_scan, core.goal_distance(pose.x, pose.y), window_grid)
+            (decision, uphill, needs_scan, core.goal_distance(pose.x, pose.y), window_grid)
         };
         // ここで手放す。スコープ末尾まで持つと sleep の間もロックを握ったままに
         // なり、広域側の計画要求がほぼ通らなくなる。
@@ -496,6 +520,7 @@ pub fn run_follow(
         }
 
         let mut speed = 0.0f32;
+        let previous_turn = turning.take();
         match decision {
             Decision::Goal => {
                 stop_cmd(cmd_pub);
@@ -503,7 +528,7 @@ pub fn run_follow(
             }
             Decision::Action { fw, rot_deg, .. } => {
                 if (latest_pose.requires_fresh_stamp() && latest_pose.get().is_none())
-                    || (needs_scan && !lock(scan_queue).latest_is_fresh(clock, scan_stamp))
+                    || (needs_scan && !lock(scan_queue).latest_extension_scan_is_fresh(clock, extension_scan))
                 {
                     stop_cmd(cmd_pub);
                     if let Some(rest) = period.checked_sub(tick_start.elapsed()) {
@@ -515,7 +540,20 @@ pub fn run_follow(
                 let mut tw = geometry_msgs::msg::Twist::default();
                 tw.linear.x = fw;
                 tw.angular.z = rot_deg.to_radians();
+                if uphill && !collision_scan_freshness.is_some_and(|scan| scan.is_fresh(clock)) {
+                    stop_cmd(cmd_pub);
+                    continue;
+                }
                 let _ = cmd_pub.publish(tw);
+                if fw == 0.0 && rot_deg != 0.0 {
+                    let (since, _, anchor) = previous_turn
+                        .filter(|(_, previous, anchor)| {
+                            tick_start.duration_since(*previous) <= 2 * period
+                                && (pose.x - anchor.x).hypot(pose.y - anchor.y) < TURN_TRANSLATION_M
+                        })
+                        .unwrap_or((tick_start, tick_start, pose));
+                    turning = Some((since, tick_start, anchor));
+                }
                 // 自分が出した指令がそのまま推定器の動作モデル (external では
                 // no-op)。dt は制御周期 — 実際の適用時間との差は motion ノイズが
                 // 吸収する。停止指令は動きゼロなので predict しない。代入は
