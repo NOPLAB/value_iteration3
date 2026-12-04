@@ -26,6 +26,7 @@ fn room(compact: bool, separated: bool) -> PlannerCore {
     }
     config.start_tolerance_cells = 0;
     config.max_solve_iter = 128;
+    config.map_extension = true;
     PlannerCore::new(b, config)
 }
 
@@ -77,4 +78,36 @@ fn the_outside_band_cannot_connect_two_normal_regions() {
     let vi = &core.local().expect("local value window").base;
     let (x, y, t) = vi_lib::planner::pose_to_cell(vi, at(11).x, at(11).y, 0.0);
     assert!(action_at(vi, x, y, t).is_none());
+}
+
+#[test]
+fn a_normal_path_and_action_cannot_clip_an_extension_corner() {
+    let mut b = build(40);
+    b.grid.resolution = CELL;
+    b.grid.data[19 * 40 + 19] = 100;
+    b.goal_margin_radius = 1.5;
+    vi_lib::bridge::extend_planning_grid(&mut b.grid, 0.75, |_| true);
+    let mut core = PlannerCore::new(b, PlanConfig { map_extension: true, ..cfg_compact() });
+    let start = pose(4.94, 5.03, 0.0);
+    let goal = pose(5.04, 4.96, 0.0);
+    assert!(core.plan(start, goal, &AtomicBool::new(false)).is_err());
+    let yaw = (goal.y - start.y).atan2(goal.x - start.x);
+    let distance = (goal.x - start.x).hypot(goal.y - start.y);
+    assert!(!core.permits_motion(pose(start.x, start.y, yaw), distance, 0.0));
+}
+
+#[test]
+fn an_empty_extension_cannot_snap_a_start_out_of_unknown_space() {
+    let mut b = build(40);
+    b.grid.resolution = CELL;
+    b.grid.data[19 * 40 + 19] = 100; // Unknown after conservative ROS map conversion.
+    b.map_penalty_radius = 0.0;
+    b.goal_margin_radius = 0.75;
+    let mut core = PlannerCore::new(b, PlanConfig { map_extension: true, ..cfg_compact() });
+    let start = pose(4.875, 4.875, 0.0);
+    assert!(!core.permits_motion(start, 0.5, 0.0));
+    assert!(matches!(
+        core.plan(start, at(29), &AtomicBool::new(false)),
+        Err(PlanError::Rollout(RolloutStatus::NoAction))
+    ));
 }

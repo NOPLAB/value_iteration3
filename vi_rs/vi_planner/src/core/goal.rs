@@ -253,6 +253,10 @@ impl PlannerCore {
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
         pending_scan: impl FnOnce() -> Option<(LaserScan, PoseView)>,
     ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
+        let origin = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
+        if self.cfg.map_extension && !self.permits_segment(origin, origin) {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
+        }
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
@@ -268,9 +272,8 @@ impl PlannerCore {
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
         }
-        let enters_no_entry = (self.has_no_entry() || self.has_map_extension) && {
-            let start = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
-            std::iter::once(start).chain(r.poses.iter().copied())
+        let enters_no_entry = (self.has_no_entry() || self.cfg.map_extension) && {
+            std::iter::once(origin).chain(r.poses.iter().copied())
                 .zip(r.poses.iter().copied())
                 .any(|(from, to)| !self.permits_segment(from, to))
         };

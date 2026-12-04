@@ -528,6 +528,9 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
         if !matches!(solver, U64Solver::Frontier2DSparseCompact { .. }) {
             return Err(anyhow!("map_extension_radius requires frontier2d_sparse_compact"));
         }
+        if p.map_scale > 1 && p.downsample_policy != "conservative" {
+            return Err(anyhow!("map_extension_radius requires conservative downsampling"));
+        }
         if p.follow_controller != "greedy" || p.scan_collision_radius == 0.0
             || p.map_clear_from_scan || p.external_pose_max_age_sec <= 0.0
             || p.localizer != "external" || !p.unknown_as_obstacle

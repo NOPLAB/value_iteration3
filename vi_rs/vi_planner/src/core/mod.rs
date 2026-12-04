@@ -312,7 +312,6 @@ pub struct PlannerCore {
     /// solve・ロールアウトには関与しない — `decide` だけがこれを通る。
     follow: Box<dyn FollowController>,
     scan_collision: ScanCollision,
-    has_map_extension: bool,
     /// greedy が実行中の行動 id と、続けた tick 数 ([`Self::decide`])。
     running_action: Mutex<Option<(usize, u32)>>,
 }
@@ -433,13 +432,11 @@ impl PlannerCore {
         // (`prepare_goal_with_progress`)。掃きスレッドの中で作ると、数秒かかる
         // 再計算をロックの中でやることになる。
         let follow = follow::make_controller(&cfg, &build.actions);
-        let has_map_extension = build.grid.data.contains(&vi_lib::state::MAP_EXTENSION);
         Self {
             build,
             cfg,
             follow,
             scan_collision: ScanCollision::default(),
-            has_map_extension,
             running_action: Mutex::new(None),
             cached: None,
             patch: None,

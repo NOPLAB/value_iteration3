@@ -439,6 +439,7 @@ pub fn build_core(
         scan_penalty_radius: params.scan_penalty_radius,
         scan_penalty: params.scan_penalty as u64,
         scan_collision_radius: params.scan_collision_radius,
+        map_extension: params.map_extension_radius > 0.0,
         solver,
         max_solve_iter: MAX_SOLVE_ITER,
         solve_chunk: SOLVE_CHUNK,

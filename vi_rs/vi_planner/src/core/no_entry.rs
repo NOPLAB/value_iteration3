@@ -1,4 +1,4 @@
-//! Continuous footprint checks for administrative no-entry cells.
+//! Continuous checks for no-entry cells and the one-way planning extension.
 
 use vi_lib::ctrl::unicycle_step;
 use vi_lib::state::MAP_EXTENSION;
@@ -17,20 +17,20 @@ impl PlannerCore {
         if fw < 0.0 && self.in_map_extension(pose) {
             return false;
         }
-        self.permits_sweep(fw.abs(), |t| {
-            let (x, y, _) =
-                unicycle_step(pose.x, pose.y, pose.yaw_rad, fw, rot_deg.to_radians(), t);
+        let rotation = rot_deg.to_radians();
+        self.permits_sweep(fw.abs(), rotation.abs(), |t| {
+            let (x, y, _) = unicycle_step(pose.x, pose.y, pose.yaw_rad, fw, rotation, t);
             (x, y)
         })
     }
 
     pub(super) fn permits_segment(&self, start: PathPose, end: PathPose) -> bool {
         let (dx, dy) = (end.x - start.x, end.y - start.y);
-        self.permits_sweep(dx.hypot(dy), |t| (start.x + dx * t, start.y + dy * t))
+        self.permits_sweep(dx.hypot(dy), 0.0, |t| (start.x + dx * t, start.y + dy * t))
     }
 
     pub fn in_map_extension(&self, pose: PoseView) -> bool {
-        self.has_map_extension && self.map_cell(pose.x, pose.y) == Some(MAP_EXTENSION)
+        self.cfg.map_extension && self.map_cell(pose.x, pose.y) == Some(MAP_EXTENSION)
     }
 
     fn map_cell(&self, x: f64, y: f64) -> Option<i8> {
@@ -46,25 +46,32 @@ impl PlannerCore {
         None
     }
 
-    fn permits_sweep(&self, length: f64, center: impl Fn(f64) -> (f64, f64)) -> bool {
+    fn permits_sweep(
+        &self,
+        length: f64,
+        angle: f64,
+        center: impl Fn(f64) -> (f64, f64),
+    ) -> bool {
         let layer = self
             .build
             .static_costmap
             .as_ref()
             .filter(|m| m.has_no_entry());
-        if layer.is_none() && !self.has_map_extension {
+        if layer.is_none() && !self.cfg.map_extension {
             return true;
         }
-        let mut can_use_extension =
-            self.has_map_extension && {
-                let (x, y) = center(0.0);
-                self.map_cell(x, y) == Some(MAP_EXTENSION)
-            };
         let g = &self.build.grid;
-        if !length.is_finite() || length > g.resolution * f64::from(g.width.max(g.height)) * 2.0 {
+        if !angle.is_finite()
+            || !length.is_finite()
+            || length > g.resolution * f64::from(g.width.max(g.height)) * 2.0
+        {
             return false;
         }
         let steps = ((length / (0.5 * g.resolution)).ceil() as u32).max(1);
+        let mut previous = center(0.0);
+        let mut can_use_extension = self.map_cell(previous.0, previous.1) == Some(MAP_EXTENSION);
+        // Linear interpolation deviates from an arc by at most max |p''| dt²/8.
+        let chord_slack = length * angle / (8.0 * f64::from(steps).powi(2));
         // The swept disk is contained in the union of sampled disks enlarged by
         // half a sample's arc length. This also catches cells touched between samples.
         let radius = self.cfg.scan_collision_radius.max(0.0) + length / (2.0 * f64::from(steps));
@@ -73,12 +80,11 @@ impl PlannerCore {
             if !x.is_finite() || !y.is_finite() {
                 return false;
             }
-            if self.has_map_extension {
-                match self.map_cell(x, y) {
-                    Some(0) => can_use_extension = false,
-                    Some(MAP_EXTENSION) if can_use_extension => {}
-                    _ => return false,
+            if self.cfg.map_extension {
+                if !self.permits_chord(previous, (x, y), chord_slack, &mut can_use_extension) {
+                    return false;
                 }
+                previous = (x, y);
             }
             let Some(layer) = layer else { return true };
             let x = (x - g.origin_x) / g.resolution;
@@ -102,5 +108,75 @@ impl PlannerCore {
             }
             true
         })
+    }
+
+    fn permits_chord(
+        &self,
+        (x0, y0): (f64, f64),
+        (x1, y1): (f64, f64),
+        slack: f64,
+        can_use_extension: &mut bool,
+    ) -> bool {
+        let end_free = match self.map_cell(x1, y1) {
+            Some(0) => true,
+            Some(MAP_EXTENSION) if *can_use_extension => false,
+            _ => return false,
+        };
+        if x0 == x1 && y0 == y1 {
+            return true;
+        }
+        let g = &self.build.grid;
+        let (x0, x1) = ((x0 - g.origin_x) / g.resolution, (x1 - g.origin_x) / g.resolution);
+        let (y0, y1) = ((y0 - g.origin_y) / g.resolution, (y1 - g.origin_y) / g.resolution);
+        let r = slack / g.resolution;
+        let (lx, hx) = (x0.min(x1) - r, x0.max(x1) + r);
+        let (ly, hy) = (y0.min(y1) - r, y0.max(y1) + r);
+        if lx < 0.0 || ly < 0.0 || hx >= f64::from(g.width) || hy >= f64::from(g.height) {
+            return false;
+        }
+        let mut first_free = 1.0_f64;
+        let mut last_extended = 0.0_f64;
+        for iy in ly.floor() as i32..=hy.floor() as i32 {
+            for ix in lx.floor() as i32..=hx.floor() as i32 {
+                let cell = g.data[(iy * g.width + ix) as usize];
+                let interval = |padding| {
+                    let mut hit = (0.0, 1.0);
+                    for (a, b, i) in [(x0, x1, ix), (y0, y1, iy)] {
+                        let lo = f64::from(i) - padding;
+                        let hi = f64::from(i + 1) + padding;
+                        if a == b {
+                            if a < lo || a >= hi {
+                                return None;
+                            }
+                        } else {
+                            let t0 = (lo - a) / (b - a);
+                            let t1 = (hi - a) / (b - a);
+                            hit.0 = f64::max(hit.0, t0.min(t1));
+                            hit.1 = f64::min(hit.1, t0.max(t1));
+                        }
+                    }
+                    (hit.0 < hit.1).then_some(hit)
+                };
+                if cell != 0 && (cell != MAP_EXTENSION || !*can_use_extension)
+                    && interval(r).is_some()
+                {
+                    return false;
+                }
+                if *can_use_extension {
+                    if let Some((first, last)) = interval(0.0) {
+                        if cell == 0 {
+                            first_free = first_free.min(first);
+                        } else if cell == MAP_EXTENSION {
+                            last_extended = last_extended.max(last);
+                        }
+                    }
+                }
+            }
+        }
+        if first_free < last_extended {
+            return false;
+        }
+        *can_use_extension &= !end_free && first_free == 1.0;
+        true
     }
 }

@@ -57,6 +57,8 @@ pub struct PlanConfig {
     pub scan_penalty: u64,
     /// Footprint radius [m] for greedy scan checks and global rollout recovery.
     pub scan_collision_radius: f64,
+    /// Keep the extension's path and motion restrictions even when no cells were added.
+    pub map_extension: bool,
     pub solver: U64Solver,
     /// solve 総イテレーション上限 (発散ガード)。
     pub max_solve_iter: u32,

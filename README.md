@@ -161,6 +161,8 @@ costmap `255` (no-entry) are not added. The published map is unchanged.
 This option requires the `frontier2d_sparse_compact` solver,
 greedy following, fresh external poses, `unknown_as_obstacle: true`,
 `map_clear_from_scan: false`, and a positive `scan_collision_radius`.
+If the map is downsampled, use the conservative policy so mixed cells do not
+turn unknown source pixels into normal free space.
 Following from the extension also requires a fresh, robot-frame scan and
 does not allow reverse commands. Mark areas that the robot must never
 enter as no-entry; a scan collision check is not an administrative boundary.

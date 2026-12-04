@@ -9,10 +9,13 @@ import subprocess
 import tempfile
 import time
 
+from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from nav2_msgs.action import ComputePathToPose
 from nav_msgs.msg import OccupancyGrid
 import rclpy
+from rclpy.action import ActionClient
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import LaserScan
 
@@ -34,6 +37,8 @@ def main() -> None:
     grid.info.resolution = 0.25
     grid.info.origin.orientation.w = 1.0
     grid.data = ([100] * 16 + [0] * 24) * 40
+    grid.data[19 * 40 + 19] = 100
+    grid.data[28 * 40 + 20] = -1
     maps.publish(grid)
 
     pose = PoseWithCovarianceStamped()
@@ -78,6 +83,12 @@ def main() -> None:
         command.extend(["-p", flag])
 
     try:
+        invalid = subprocess.run(
+            command + ["-p", "map_scale:=2", "-p", "downsample_policy:=optimistic"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert invalid.returncode != 0
+        assert "map_extension_radius requires conservative downsampling" in invalid.stderr
         with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
             command, stdout=log, stderr=subprocess.STDOUT,
         ) as process:
@@ -96,6 +107,30 @@ def main() -> None:
                 scan_enabled = False
                 spin_until(lambda: bool(commands and not moving(commands[-1])), timeout=1.0)
                 print("PASS: occupied start follows the ordinary policy only with a fresh scan",
+                      flush=True)
+
+                client = ActionClient(node, ComputePathToPose, "compute_path_to_pose")
+                try:
+                    spin_until(client.server_is_ready)
+                    for start_xy, goal_xy in [
+                        ((4.94, 5.03), (5.04, 4.96)),  # clips the corner of (19, 19)
+                        ((5.125, 7.125), (7.375, 7.125)),  # starts on the raw -1 cell
+                    ]:
+                        plan = ComputePathToPose.Goal()
+                        plan.use_start = True
+                        for p, (x, y) in ((plan.start, start_xy), (plan.goal, goal_xy)):
+                            p.header.frame_id = "map"
+                            p.pose.position.x, p.pose.position.y = x, y
+                            p.pose.orientation.w = 1.0
+                        sent = client.send_goal_async(plan)
+                        spin_until(sent.done)
+                        assert sent.result().accepted
+                        reply = sent.result().get_result_async()
+                        spin_until(reply.done)
+                        assert reply.result().status == GoalStatus.STATUS_ABORTED, start_xy
+                finally:
+                    client.destroy()
+                print("PASS: corner shortcut, unknown start, and optimistic reduction are rejected",
                       flush=True)
             finally:
                 process.terminate()
