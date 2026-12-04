@@ -1,7 +1,9 @@
 //! Pack the static, traversable columns without changing the sink's map indices.
 use std::mem::size_of;
 
-use crate::{msg::OccupancyGrid, params::MAX_COST, static_costmap::StaticCostmap};
+use crate::{
+    msg::OccupancyGrid, params::MAX_COST, state::traversable_occupancy, static_costmap::StaticCostmap,
+};
 
 use super::CompactSink;
 
@@ -9,7 +11,7 @@ const BYTES_PER_STATE: usize = size_of::<u64>() + size_of::<i32>();
 const BLOCKED: u32 = u32::MAX;
 
 pub(super) fn traversable(occupancy: i8, costs: Option<&StaticCostmap>, index: usize) -> bool {
-    occupancy == 0 && !costs.is_some_and(|layer| layer.no_entry(index))
+    traversable_occupancy(occupancy) && !costs.is_some_and(|layer| layer.no_entry(index))
 }
 
 #[derive(Clone, Copy)]

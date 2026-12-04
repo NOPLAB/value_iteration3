@@ -152,7 +152,7 @@ pub(crate) struct MapSource<'a> {
     nx: i32,
     ny: i32,
     nt: i32,
-    /// (ix,iy) の free（`map.data==0`）。線形 xy 順で 64 セル/語のビットセット。
+    /// (ix,iy) の通常・拡張セルの通行可否。線形 xy 順で 64 セル/語のビットセット。
     free_bits: Vec<u64>,
     map: &'a OccupancyGrid,
     /// (ix,iy) の `penalty`（local_penalty=0）のコードブック索引。値本体は `pen_table`。
