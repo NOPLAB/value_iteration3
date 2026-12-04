@@ -288,14 +288,14 @@ pub fn build_core(
     // 19F を map_scale 2 で解いたときの実測は 654.8 MB (states 444.7 + orders 210.1) で、
     // 56 B/state だけで見積もると 4 割以上足りない。compact は確定出力 12 B/state だけ。
     let states_gb = nstates as f64 * 80.0 / 1e9;
-    let output = use_compact.then(|| {
+    let compact_output_size = || {
         CompactOutputLayout::measure(
             &vi_grid,
             static_costmap.as_deref(),
             params.theta_cell_num as usize,
         )
-    });
-    let sink_gb = output.map_or(0.0, |size| size.bytes() as f64 / 1e9);
+    };
+    let output = use_compact.then(compact_output_size);
     // 先読みは価値関数を 2 本持つ (走っている点のと、次の点の)。密ならメモリ、
     // compact ならディスクがそのぶん要る。見積もりは常に 2 倍で語ること。
     let fields = if params.waypoint_prefetch { 2.0 } else { 1.0 };
@@ -329,13 +329,14 @@ pub fn build_core(
         // 生きる場はちょうど 2 つ (走行中のと、次の) で頭打ちになる。新しい場を
         // 確保する前に必ず古いほうを手放しているため — 走行中の核は solve の前に
         // `cached = None`、先読みは注文を受ける前に採用待ちを捨てる。
+        let field_gb = output.map_or(states_gb, |size| size.bytes() as f64 / 1e9);
         eprintln!(
             "vi_planner: waypoint prefetch on ({} threads) — {} for {:.2} GB \
              (2 x {:.2} GB: the goal being driven to, and the next one)",
             params.waypoint_prefetch_threads.max(1),
             if use_compact { "budget compact output" } else { "budget RAM" },
-            if use_compact { sink_gb * 2.0 } else { states_gb * 2.0 },
-            if use_compact { sink_gb } else { states_gb },
+            field_gb * 2.0,
+            field_gb,
         );
     }
     // 密の見積もりが**いまの空きメモリ**を超えたら起動を止める。ここまで来れば
@@ -356,13 +357,15 @@ pub fn build_core(
                 ""
             };
             if need_gb > avail_gb {
+                let compact_gb = compact_output_size().bytes() as f64 / 1e9;
                 return Err(anyhow!(
                     "the dense value function needs {need_gb:.2} GB (states + sweep_orders) for \
                      {nstates} states{doubled}, but only {avail_gb:.2} GB is available on this \
                      machine.\n\
                      Raise map_scale (halving the resolution quarters this), free memory, or \
                      switch to solver: frontier2d_sparse_compact (+ compact_sink_dir), which \
-                     keeps only {sink_gb:.2} GB of finalized output and hydrates a small patch \
+                     uses {compact_gb:.2} GB of output storage per field (including the index) \
+                     and hydrates a small patch \
                      around the robot for following. The local -> global feedback (global_sweep) \
                      works there too — it repairs the sink tile by tile instead of sweeping a \
                      full `states` array."
