@@ -121,11 +121,16 @@ fn a_returned_path_cannot_touch_a_prohibited_grid_vertex() {
         b.map_penalty_radius = 0.0;
         b.goal_margin_radius = 1.5;
         let mut core = PlannerCore::new(b, PlanConfig { map_extension: true, ..cfg_compact() });
-        let start = pose(4.96875, 5.03125, 0.0);
-        let goal = pose(5.03125, 4.96875, 0.0);
-        if let Ok((path, _)) = core.plan(start, goal, &AtomicBool::new(false)) {
-            assert!(path.iter().all(|p| !(5.0..5.25).contains(&p.x)
-                || !(5.0..5.25).contains(&p.y)));
+        for (start, goal) in [
+            (pose(4.96875, 5.03125, 0.0), pose(5.03125, 4.96875, 0.0)),
+            // Floating-point interpolation can land on (5, 5) even when the
+            // intersection parameters of the two grid lines differ.
+            (pose(4.97, 5.02, 0.0), pose(5.06, 4.96, 0.0)),
+        ] {
+            if let Ok((path, _)) = core.plan(start, goal, &AtomicBool::new(false)) {
+                assert!(path.iter().all(|p| !(5.0..5.25).contains(&p.x)
+                    || !(5.0..5.25).contains(&p.y)), "cell={cell}, path={path:?}");
+            }
         }
     }
 }

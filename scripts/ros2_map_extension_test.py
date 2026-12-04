@@ -38,6 +38,7 @@ def main() -> None:
     grid.info.origin.orientation.w = 1.0
     grid.data = ([100] * 16 + [0] * 24) * 40
     grid.data[19 * 40 + 19] = 100
+    grid.data[20 * 40 + 20] = 100
     grid.data[28 * 40 + 20] = -1
     maps.publish(grid)
 
@@ -115,6 +116,7 @@ def main() -> None:
                     for start_xy, goal_xy in [
                         ((4.94, 5.03), (5.04, 4.96)),  # clips the corner of (19, 19)
                         ((4.71875, 4.78125), (4.78125, 4.71875)),  # touches its vertex
+                        ((4.97, 5.02), (5.06, 4.96)),  # rounds onto a vertex in densify
                         ((4.96875, 7.03125), (5.03125, 6.96875)),  # touches the -1 vertex
                         ((5.125, 7.125), (7.375, 7.125)),  # starts on the raw -1 cell
                     ]:

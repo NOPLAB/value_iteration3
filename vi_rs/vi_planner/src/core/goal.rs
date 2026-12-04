@@ -272,11 +272,13 @@ impl PlannerCore {
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
         }
-        let enters_no_entry = (self.has_no_entry() || self.cfg.map_extension) && {
-            std::iter::once(origin).chain(r.poses.iter().copied())
-                .zip(r.poses.iter().copied())
-                .any(|(from, to)| !self.permits_segment(from, to))
+        let path_is_permitted = |poses: &[PathPose]| {
+            std::iter::once(origin).chain(poses.iter().copied())
+                .zip(poses.iter().copied())
+                .all(|(from, to)| self.permits_segment(from, to))
         };
+        let enters_no_entry =
+            (self.has_no_entry() || self.cfg.map_extension) && !path_is_permitted(&r.poses);
         if r.status == RolloutStatus::LoopDetected || enters_no_entry {
             let pending = pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
@@ -298,6 +300,10 @@ impl PlannerCore {
         } else {
             r.poses
         };
+        // Interpolation can round a pose onto the far side of a grid boundary.
+        if self.cfg.map_extension && !path_is_permitted(&poses) {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
+        }
         Ok((
             poses.clone(),
             PlanStats {
