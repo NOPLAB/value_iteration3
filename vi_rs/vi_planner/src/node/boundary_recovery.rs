@@ -13,22 +13,45 @@ const ATTEMPT_LIMIT: Duration = Duration::from_secs(20);
 
 pub struct TimedScan {
     scan: RecoveryScan,
+    freshness: ScanFreshness,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScanFreshness {
     stamp: i64,
     received: Instant,
+}
+
+impl ScanFreshness {
+    pub fn from_msg(msg: &sensor_msgs::msg::LaserScan, clock: &Clock) -> Option<Self> {
+        let stamp =
+            i64::from(msg.header.stamp.sec) * 1_000_000_000 + i64::from(msg.header.stamp.nanosec);
+        if msg.header.stamp.nanosec >= 1_000_000_000 {
+            return None;
+        }
+        Self::at_receipt(stamp, clock_ns(clock)?, Instant::now())
+    }
+
+    fn at_receipt(stamp: i64, now: i64, received: Instant) -> Option<Self> {
+        stamp_is_fresh(stamp, now).then_some(Self { stamp, received })
+    }
+
+    pub(super) fn is_fresh(self, clock: &Clock) -> bool {
+        clock_ns(clock).is_some_and(|now| self.is_fresh_at(now, Instant::now()))
+    }
+
+    fn is_fresh_at(self, now_ros: i64, now_steady: Instant) -> bool {
+        now_steady.saturating_duration_since(self.received) < SCAN_AGE
+            && stamp_is_fresh(self.stamp, now_ros)
+    }
 }
 
 impl TimedScan {
     pub fn from_msg(
         msg: &sensor_msgs::msg::LaserScan,
-        clock: &Clock,
+        freshness: ScanFreshness,
         rear_blind_rad: f64,
     ) -> Option<Self> {
-        let stamp =
-            i64::from(msg.header.stamp.sec) * 1_000_000_000 + i64::from(msg.header.stamp.nanosec);
-        let received = Instant::now();
-        if !fresh(stamp, clock) {
-            return None;
-        }
         let scan = RecoveryScan::new(
             msg.angle_min,
             msg.angle_increment,
@@ -37,24 +60,46 @@ impl TimedScan {
             &msg.ranges,
             rear_blind_rad,
         )?;
-        Some(Self {
-            scan,
-            stamp,
-            received,
-        })
+        Some(Self { scan, freshness })
     }
 
     pub fn get(&self, clock: &Clock) -> Option<&RecoveryScan> {
-        (self.received.elapsed() < SCAN_AGE && fresh(self.stamp, clock)).then_some(&self.scan)
+        self.freshness.is_fresh(clock).then_some(&self.scan)
     }
 }
 
-pub(super) fn fresh(stamp: i64, clock: &Clock) -> bool {
-    let Ok((sec, nanos)) = clock.now().to_sec_nanosec() else {
-        return false;
-    };
-    let now = i64::from(sec) * 1_000_000_000 + i64::from(nanos);
-    stamp > 0 && u64::try_from(now - stamp).is_ok_and(|age| Duration::from_nanos(age) < SCAN_AGE)
+fn clock_ns(clock: &Clock) -> Option<i64> {
+    let (sec, nanos) = clock.now().to_sec_nanosec().ok()?;
+    Some(i64::from(sec) * 1_000_000_000 + i64::from(nanos))
+}
+
+fn stamp_is_fresh(stamp: i64, now: i64) -> bool {
+    stamp > 0 && now.checked_sub(stamp)
+        .and_then(|age| u64::try_from(age).ok())
+        .is_some_and(|age| Duration::from_nanos(age) < SCAN_AGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_future_scan_is_rejected_at_receipt() {
+        let now = Instant::now();
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(0, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 13_100_000_000, now).is_some());
+    }
+
+    #[test]
+    fn scan_expires_on_either_clock() {
+        let received = Instant::now();
+        let stamp = 10_000_000_000;
+        let scan = ScanFreshness::at_receipt(stamp, stamp, received).expect("fresh at receipt");
+        assert!(scan.is_fresh_at(stamp + 240_000_000, received + Duration::from_millis(240)));
+        assert!(!scan.is_fresh_at(stamp, received + Duration::from_millis(250)));
+        assert!(!scan.is_fresh_at(stamp + 250_000_000, received));
+    }
 }
 
 #[derive(Default)]

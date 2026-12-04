@@ -256,10 +256,12 @@ fn main() -> Result<()> {
         node.create_subscription::<sensor_msgs::msg::LaserScan, _>(
             params.scan_topic.as_str().best_effort().keep_last(5),
             move |msg: sensor_msgs::msg::LaserScan| {
+                let freshness = node::boundary_recovery::ScanFreshness::from_msg(&msg, &h.est_clock);
                 if recovery {
-                    let scan = (msg.header.frame_id == recovery_frame.as_str())
-                        .then(|| node::boundary_recovery::TimedScan::from_msg(&msg, &h.est_clock, rear_blind_rad))
-                        .flatten().map(Arc::new);
+                    let scan = freshness
+                        .filter(|_| msg.header.frame_id == recovery_frame.as_str())
+                        .and_then(|fresh| node::boundary_recovery::TimedScan::from_msg(&msg, fresh, rear_blind_rad))
+                        .map(Arc::new);
                     *lock(&h.recovery_scan) = scan;
                 }
                 let scan = vi_scan_from(&msg);
@@ -275,9 +277,7 @@ fn main() -> Result<()> {
                     h.latest_pose.set(p);
                     p
                 };
-                let stamp = i64::from(msg.header.stamp.sec) * 1_000_000_000
-                    + i64::from(msg.header.stamp.nanosec);
-                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, stamp });
+                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, freshness });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }

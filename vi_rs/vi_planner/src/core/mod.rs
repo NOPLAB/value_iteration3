@@ -323,7 +323,7 @@ pub struct PlannerCore {
     scan_collision: ScanCollision,
     boundary_recovery: Option<boundary_recovery::BoundaryRecovery>,
     /// greedy が実行中の行動 id と、続けた tick 数 ([`Self::decide`])。
-    running_action: Mutex<Option<(usize, u32)>>,
+    running_action: Mutex<Option<(usize, u32, bool)>>,
 }
 
 /// 2 つのゴール `(x, y, θ[deg])` を「同じ」とみなせるか。キャッシュの再利用判定と

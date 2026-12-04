@@ -87,7 +87,7 @@ pub use vi_lib::localize::Estimator as Loc;
 pub struct ScanObservation {
     pub scan: ViLaserScan,
     pub pose: Option<PoseView>,
-    pub stamp: i64,
+    pub freshness: Option<super::boundary_recovery::ScanFreshness>,
 }
 
 #[derive(Default)]

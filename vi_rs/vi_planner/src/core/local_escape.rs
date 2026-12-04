@@ -17,7 +17,7 @@ impl PlannerCore {
         vi: &ValueIterator,
         start: PoseView,
         stalled_turn: bool,
-    ) -> Option<Decision> {
+    ) -> Option<(Decision, bool)> {
         const STEPS: usize = 4;
         const BEAM: usize = 12;
         let cell = |p: PoseView| pose_to_cell(vi, p.x, p.y, p.yaw_rad);
@@ -81,10 +81,13 @@ impl PlannerCore {
             next.clear();
         }
         let action = best?;
-        Some(Decision::Action {
-            id: usize::try_from(action.id).ok(),
-            fw: action.delta_fw,
-            rot_deg: action.delta_rot,
-        })
+        Some((
+            Decision::Action {
+                id: usize::try_from(action.id).ok(),
+                fw: action.delta_fw,
+                rot_deg: action.delta_rot,
+            },
+            best_rank >= start_value,
+        ))
     }
 }

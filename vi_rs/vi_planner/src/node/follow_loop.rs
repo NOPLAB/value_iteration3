@@ -20,7 +20,7 @@ use vi_planner::core::{
     weighted_modes, Decision, PathGuide, PlanError,
 };
 
-use super::boundary_recovery::{fresh as scan_stamp_is_fresh, Attempt};
+use super::boundary_recovery::Attempt;
 use super::handles::FollowCtx;
 use super::msg::{poses_to_path, ros_grid_from, stop_cmd};
 
@@ -226,7 +226,7 @@ pub fn run_follow(
     let mut creep_rot = 0.0f64;
     let mut recovery = Attempt::default();
     let mut turning: Option<(Instant, Instant, PoseView)> = None;
-    let mut collision_scan_stamp = 0;
+    let mut collision_scan_freshness = None;
     loop {
         let tick_start = Instant::now();
         // cancel では止めない。BT は経路が更新されるたびに follow_path を送り直す
@@ -453,7 +453,7 @@ pub fn run_follow(
         let scans = scan_queue.lock().unwrap().take_pending();
 
         let scan_for_recovery = lock(recovery_scan).clone();
-        let (decision, escape, dist, window_grid) = {
+        let (decision, uphill, escape, dist, window_grid) = {
             // 広域側が別ゴールを解いてキャッシュを差し替えていたら、その方策で
             // 走らせるわけにはいかない。既存のプリエンプトと同じ扱いで抜ける。
             if !core.is_cached_goal(goal) {
@@ -465,7 +465,7 @@ pub fn run_follow(
             for observation in &scans {
                 core.observe_scan_gated_from(&observation.scan, pose, observation.pose, scan_shift);
                 if observation.pose.is_some() {
-                    collision_scan_stamp = observation.stamp;
+                    collision_scan_freshness = observation.freshness;
                 }
             }
             // 自己位置が曖昧なほど壁際のマージンを広げる (文献 4·2·2)。注入の後に
@@ -487,28 +487,30 @@ pub fn run_follow(
             // 集合は収束していても数千セルあるので、`hyps.len() >= 2` は常に真に
             // なり follow_controller が一度も動かない (tb3 デモで実測、
             // `mode_count` の doc 参照)。
-            let (decision, escape) = if core.boundary_recovery_needed(pose) {
+            let (decision, uphill, escape) = if core.boundary_recovery_needed(pose) {
                 let scan = scan_for_recovery.as_ref().and_then(|s| s.get(clock));
-                (Decision::NoAction, recovery.next(&core, pose, scan))
+                (Decision::NoAction, false, recovery.next(&core, pose, scan))
             } else if recovery.active() {
                 recovery = Attempt::default();
-                (Decision::NoAction, None)
+                (Decision::NoAction, false, None)
             } else if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
                 // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
-                (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), None)
+                (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), false, None)
             } else {
                 let stalled_turn = path_guide.is_some()
                     && turning.is_some_and(|(since, previous, anchor)| {
                         tick_start.duration_since(previous) <= 2 * period
                             && tick_start.duration_since(since) >= STALLED_TURN_TIME
                             && (pose.x - anchor.x).hypot(pose.y - anchor.y) < TURN_TRANSLATION_M
-                    })
-                    && scan_stamp_is_fresh(collision_scan_stamp, clock);
-                let decision = path_guide
+                    });
+                let fresh_scan = path_guide.is_some()
+                    && collision_scan_freshness.is_some_and(|scan| scan.is_fresh(clock));
+                let (decision, uphill) = path_guide
                     .as_mut()
                     .and_then(|guide| guide.decide(&core, pose))
-                    .unwrap_or_else(|| core.decide_tick_with_turn_recovery(pose, stalled_turn));
-                (decision, None)
+                    .map_or_else(|| core.decide_tick_with_turn_recovery(pose, stalled_turn, fresh_scan),
+                        |guided| (guided, false));
+                (decision, uphill, None)
             };
             let decision = match decision {
                 Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {
@@ -516,7 +518,7 @@ pub fn run_follow(
                 }
                 safe => safe,
             };
-            (decision, escape, core.goal_distance(pose.x, pose.y), window_grid)
+            (decision, uphill, escape, core.goal_distance(pose.x, pose.y), window_grid)
         };
         // ここで手放す。スコープ末尾まで持つと sleep の間もロックを握ったままに
         // なり、広域側の計画要求がほぼ通らなくなる。
@@ -576,6 +578,10 @@ pub fn run_follow(
                 let mut tw = geometry_msgs::msg::Twist::default();
                 tw.linear.x = fw;
                 tw.angular.z = rot_deg.to_radians();
+                if uphill && !collision_scan_freshness.is_some_and(|scan| scan.is_fresh(clock)) {
+                    stop_cmd(cmd_pub);
+                    continue;
+                }
                 let _ = cmd_pub.publish(tw);
                 if fw == 0.0 && rot_deg != 0.0 {
                     let (since, _, anchor) = previous_turn

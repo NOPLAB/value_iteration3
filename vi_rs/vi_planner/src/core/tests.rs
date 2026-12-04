@@ -349,7 +349,7 @@ fn stalled_turn_recovery_can_take_a_checked_uphill_exit() {
     assert_eq!(core.forward_escape(vi, start, false), None);
     assert!(matches!(
         core.forward_escape(vi, start, true),
-        Some(Decision::Action { fw: 0.0, rot_deg: 90.0, .. })
+        Some((Decision::Action { fw: 0.0, rot_deg: 90.0, .. }, true))
     ));
 }
 
@@ -689,6 +689,13 @@ fn greedy_finishes_a_one_second_action_unless_it_becomes_unsafe() {
         assert_eq!(core.decide_tick(away), forward, "a running action is finished");
     }
     assert_eq!(core.decide_tick(away), turn, "the next action starts after one second");
+
+    let Decision::Action { id: Some(forward_id), .. } = forward else {
+        panic!("the greedy action must have an id");
+    };
+    *lock(&core.running_action) = Some((forward_id, 1, true));
+    assert_eq!(core.decide_tick_with_turn_recovery(away, false, true), (forward, true));
+    assert_eq!(core.decide_tick_with_turn_recovery(away, false, false), (turn, false));
 
     let mut core = solved();
     assert_eq!(core.decide_tick(start), forward);
