@@ -15,8 +15,8 @@
 //!
 //! # sink が共有場になる (書き戻し + penalty 表)
 //!
-//! パッチだけで回すと、狭域の成果はパッチの外へ出られない。sink は全域ぶんの配列
-//! なので、**狭域が動かした窓を毎 tick sink へ書き戻す** ([`PlannerCore::commit_window`])
+//! パッチだけで回すと、狭域の成果はパッチの外へ出られない。sink には通行可能な
+//! 全セルの書き込み先があり、**狭域が動かした窓を毎 tick sink へ書き戻す** ([`PlannerCore::commit_window`])
 //! と、密経路の `states` と同じ意味で共有場になる。
 //!
 //! ただし sink は `(value, action)` の 12 B/state しか持たない。値を書き戻しても
@@ -51,7 +51,8 @@ use vi_lib::params::{MAX_COST, PROB_BASE};
 use vi_lib::planner::CompactPolicy;
 use vi_lib::planner::PolicyView;
 use vi_lib::solvers::frontier2d_sparse_compact::{
-    default_threads, solve_compact_mapped_observed, CompactSink, MmapSink, RamSink,
+    default_threads, solve_compact_mapped_observed, CompactOutputLayout, CompactSink, MmapSink,
+    RamSink,
 };
 use vi_lib::state::State;
 use vi_lib::value_iterator::ValueIterator;
@@ -464,6 +465,7 @@ pub(super) fn hydrate_states(
                     iy: 0,
                     it: 0,
                     free: false,
+                    extended: false,
                     final_state: false,
                     optimal_action: None,
                 }
@@ -489,6 +491,7 @@ pub(super) fn hydrate_states(
                 s.iy = py;
                 s.it = it;
                 s.free = free;
+                s.extended = proto.extended;
                 s.penalty = static_penalty;
                 s.local_penalty = pen;
                 s.total_cost = v;
@@ -564,15 +567,18 @@ fn commit_states(
 ///
 /// 先読みを使わないときは `gen` が None で、置き場は従来どおり `dir` 直下。
 fn make_sink(
-    nstates: usize,
+    layout: CompactOutputLayout,
     dir: &SinkDir,
     gen: &SinkGen,
 ) -> Result<Box<dyn CompactSink + Send>, PlanError> {
-    let Some(dir) = dir else { return Ok(Box::new(RamSink::new(nstates))) };
-    let boxed = |s| Box::new(s) as Box<dyn CompactSink + Send>;
+    let nstates = layout.states();
+    let Some(dir) = dir.as_ref().filter(|_| nstates != 0) else {
+        return Ok(layout.pack(RamSink::new(nstates)));
+    };
+    let pack = |sink| layout.pack(sink);
     let Some(counter) = gen else {
         return MmapSink::new(dir, nstates)
-            .map(boxed)
+            .map(pack)
             .map_err(|e| PlanError::Sink(e.to_string()));
     };
     let n = counter.fetch_add(1, Ordering::Relaxed);
@@ -582,7 +588,7 @@ fn make_sink(
         remove_stale_generations(dir);
     }
     MmapSink::new_owned(&dir.join(format!("gen{n}")), nstates)
-        .map(boxed)
+        .map(pack)
         .map_err(|e| PlanError::Sink(e.to_string()))
 }
 
@@ -626,9 +632,9 @@ impl PlannerCore {
     ) -> Result<Field, PlanError> {
         let g = &self.build.grid;
         let nt = self.build.theta_cell_num;
-        let nstates = g.width as usize * g.height as usize * nt as usize;
+        let layout = CompactOutputLayout::new(g, self.build.static_costmap.as_deref(), nt as usize);
         let mut sink =
-            make_sink(nstates, &self.cfg.compact_sink_dir, &self.cfg.compact_sink_gen)?;
+            make_sink(layout, &self.cfg.compact_sink_dir, &self.cfg.compact_sink_gen)?;
         let nthreads =
             if self.cfg.vi_threads > 0 { self.cfg.vi_threads } else { default_threads() };
 

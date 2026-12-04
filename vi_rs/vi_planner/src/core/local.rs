@@ -3,6 +3,10 @@ use super::*;
 use vi_lib::State;
 
 impl PlannerCore {
+    pub(super) fn clear_running_action(&self) {
+        *lock(&self.running_action) = None;
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // 狭域が読み書きする密な局所 VI
     //

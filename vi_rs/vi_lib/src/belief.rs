@@ -23,7 +23,6 @@
 //! 尤度・平均・ESS はすべて active だけを舐める。`weight_skip_ratio` の枝刈りが
 //! 集合を belief の広がりに比例した大きさに保つ。
 
-mod localizer;
 mod observation;
 
 use crate::bridge::PoseView;
@@ -626,6 +625,10 @@ impl Belief {
     /// vi 格子の free セル数 (起動ログ / 一様混合の分母)。
     pub fn free_cells(&self) -> usize {
         self.n_free
+    }
+
+    pub(crate) fn estimator_name(&self) -> &'static str {
+        if self.cfg.viterbi { "viterbi" } else { "belief" }
     }
 
     /// 直近の補正の観測一致度 [0,1] (belief 加重のビーム幾何平均尤度)。

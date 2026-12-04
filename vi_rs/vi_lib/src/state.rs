@@ -5,6 +5,9 @@
 use crate::msg::OccupancyGrid;
 use crate::params::{MAX_COST, PROB_BASE};
 
+/// Internal planning-grid marker. It is not an OccupancyGrid wire value.
+pub const MAP_EXTENSION: i8 = i8::MIN;
+
 #[derive(Clone, Debug)]
 pub struct State {
     pub total_cost: u64,
@@ -14,6 +17,7 @@ pub struct State {
     pub iy: i32,
     pub it: i32,
     pub free: bool,
+    pub extended: bool,
     pub final_state: bool,
     /// 本家 `Action *optimal_action_` → `actions` ベクタへの索引。
     pub optimal_action: Option<usize>,
@@ -42,11 +46,17 @@ impl State {
             final_state: false,
             optimal_action: None,
             free: false,
+            extended: false,
         };
 
         // free_ = (map.data[y*x_num + x] == 0)
         let idx0 = (y * x_num + x) as usize;
-        s.free = map.data[idx0] == 0;
+        s.extended = map.data[idx0] == MAP_EXTENSION;
+        s.free = map.data[idx0] == 0 || s.extended;
+        if s.extended {
+            s.penalty = (margin_penalty * PROB_BASE as f64) as u64 + PROB_BASE;
+            return s;
+        }
         if !s.free {
             return s;
         }

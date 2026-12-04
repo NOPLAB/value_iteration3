@@ -39,7 +39,6 @@
 //! vi_lib のみに依存し、ホストで `cargo test --lib` できる (分離クレート
 //! 方式; リポジトリ CLAUDE.md 参照)。
 
-mod boundary_recovery;
 mod compact;
 mod config;
 mod goal;
@@ -59,7 +58,6 @@ mod value_grid;
 #[cfg(test)]
 mod tests;
 
-pub use boundary_recovery::{RecoveryDrive, RecoveryScan};
 pub use config::{
     BuildParams, Decision, PlanConfig, PlanEndpoint, PlanError, PlanStats, SinkDir, SinkGen, SolveStats,
 };
@@ -321,7 +319,6 @@ pub struct PlannerCore {
     /// solve・ロールアウトには関与しない — `decide` だけがこれを通る。
     follow: Box<dyn FollowController>,
     scan_collision: ScanCollision,
-    boundary_recovery: Option<boundary_recovery::BoundaryRecovery>,
     /// greedy が実行中の行動 id と、続けた tick 数 ([`Self::decide`])。
     running_action: Mutex<Option<(usize, u32, bool)>>,
 }
@@ -454,7 +451,6 @@ impl PlannerCore {
             cfg,
             follow,
             scan_collision: ScanCollision::default(),
-            boundary_recovery: None,
             running_action: Mutex::new(None),
             cached: None,
             patch: None,

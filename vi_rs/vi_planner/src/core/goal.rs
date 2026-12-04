@@ -89,7 +89,7 @@ impl PlannerCore {
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<SolveStats, PlanError> {
         let target = PathPose { x: goal.x, y: goal.y, yaw: goal.yaw_rad };
-        if !self.permits_segment(target, target) {
+        if self.in_map_extension(goal) || !self.permits_segment(target, target) {
             return Err(PlanError::NoGoalStates);
         }
         let goal_t_deg = yaw_to_goal_theta_deg(goal.yaw_rad);
@@ -265,6 +265,10 @@ impl PlannerCore {
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
         pending_scan: impl FnOnce() -> Option<(LaserScan, PoseView)>,
     ) -> Result<(Vec<PathPose>, PlanStats), PlanError> {
+        let origin = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
+        if self.cfg.map_extension && !self.permits_segment(origin, origin) {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
+        }
         let mut s = self.prepare_goal_with_progress(goal, Some(start), cancel, on_chunk)?;
 
         let mut r = self.rollout(start);
@@ -284,7 +288,14 @@ impl PlannerCore {
             r = self.rollout(start);
         }
         let split_goal = self.build.goal_plan_radius.is_some();
-        let pending = if r.status == RolloutStatus::LoopDetected || self.has_no_entry() || split_goal {
+        let path_is_permitted = |poses: &[PathPose]| {
+            std::iter::once(origin).chain(poses.iter().copied())
+                .zip(poses.iter().copied())
+                .all(|(from, to)| self.permits_segment(from, to))
+        };
+        let pending = if r.status == RolloutStatus::LoopDetected
+            || self.has_no_entry() || self.cfg.map_extension || split_goal
+        {
             pending_scan().map(|(scan, pose)| {
                 let mut collision = ScanCollision::default();
                 collision.observe(&scan, pose);
@@ -335,6 +346,10 @@ impl PlannerCore {
         } else {
             r.poses
         };
+        // Interpolation can round a pose onto the far side of a grid boundary.
+        if self.cfg.map_extension && !path_is_permitted(&poses) {
+            return Err(PlanError::Rollout(RolloutStatus::NoAction));
+        }
         Ok((
             poses.clone(),
             PlanStats {
@@ -354,7 +369,7 @@ impl PlannerCore {
         collision: Option<&ScanCollision>,
     ) -> Option<usize> {
         let check_map = self.build.goal_plan_radius.is_some() && rollout.reached_goal();
-        if !check_map && !self.has_no_entry() {
+        if !check_map && !self.has_no_entry() && !self.cfg.map_extension {
             return None;
         }
         // The nominal-goal chord is replaced by the checked terminal approach.

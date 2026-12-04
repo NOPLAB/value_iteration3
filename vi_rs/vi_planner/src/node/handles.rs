@@ -3,7 +3,7 @@
 //! ここにあるものは**ゴールが変わっても作り直さない**。ゴールごとに変わるもの
 //! (cancel フラグ・進捗の宛先) はアクションサーバ側 ([`super::servers`]) が持つ。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use vi_lib::bridge::PoseView;
@@ -14,7 +14,6 @@ use vi_planner::core::PlannerCore;
 use rclrs::*;
 
 use super::follow_loop::FollowTuning;
-use super::boundary_recovery::TimedScan;
 use super::msg::ros_grid_from;
 use super::pose::PoseSlot;
 
@@ -84,20 +83,90 @@ pub struct PlanPub {
 
 pub use vi_lib::localize::Estimator as Loc;
 
+const SCAN_AGE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScanFreshness {
+    stamp: i64,
+    received: Instant,
+}
+
+impl ScanFreshness {
+    pub fn from_msg(msg: &sensor_msgs::msg::LaserScan, clock: &Clock) -> Option<Self> {
+        let stamp = &msg.header.stamp;
+        if stamp.nanosec >= 1_000_000_000 {
+            return None;
+        }
+        let stamp = i64::from(stamp.sec) * 1_000_000_000 + i64::from(stamp.nanosec);
+        Self::at_receipt(stamp, clock_ns(clock)?, Instant::now())
+    }
+
+    fn at_receipt(stamp: i64, now: i64, received: Instant) -> Option<Self> {
+        stamp_is_fresh(stamp, now).then_some(Self { stamp, received })
+    }
+
+    pub(super) fn is_fresh(self, clock: &Clock) -> bool {
+        clock_ns(clock).is_some_and(|now| self.is_fresh_at(now, Instant::now()))
+    }
+
+    fn is_fresh_at(self, now: i64, steady: Instant) -> bool {
+        steady.saturating_duration_since(self.received) < SCAN_AGE && stamp_is_fresh(self.stamp, now)
+    }
+}
+
+fn clock_ns(clock: &Clock) -> Option<i64> {
+    let (sec, nanos) = clock.now().to_sec_nanosec().ok()?;
+    Some(i64::from(sec) * 1_000_000_000 + i64::from(nanos))
+}
+
+fn stamp_is_fresh(stamp: i64, now: i64) -> bool {
+    stamp > 0 && now.checked_sub(stamp)
+        .and_then(|age| u64::try_from(age).ok())
+        .is_some_and(|age| Duration::from_nanos(age) < SCAN_AGE)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn a_future_scan_is_rejected_at_receipt() {
+        let now = Instant::now();
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(0, 10_000_000_000, now).is_none());
+        assert!(ScanFreshness::at_receipt(13_000_000_000, 13_100_000_000, now).is_some());
+    }
+
+    #[test]
+    fn scan_expires_on_either_clock() {
+        let received = Instant::now();
+        let stamp = 10_000_000_000;
+        let scan = ScanFreshness::at_receipt(stamp, stamp, received).expect("fresh at receipt");
+        assert!(scan.is_fresh_at(stamp + 240_000_000, received + Duration::from_millis(240)));
+        assert!(!scan.is_fresh_at(stamp, received + Duration::from_millis(250)));
+        assert!(!scan.is_fresh_at(stamp + 250_000_000, received));
+    }
+}
+
 pub struct ScanObservation {
     pub scan: ViLaserScan,
     pub pose: Option<PoseView>,
-    pub freshness: Option<super::boundary_recovery::ScanFreshness>,
+    pub freshness: Option<ScanFreshness>,
+    pub extension_frame: bool,
 }
 
 #[derive(Default)]
 pub struct ScanQueue {
     pending: Vec<ScanObservation>,
     latest_posed: Option<(ViLaserScan, PoseView)>,
+    latest_extension_scan: Option<ScanFreshness>,
 }
 
 impl ScanQueue {
     pub fn push(&mut self, observation: ScanObservation) {
+        self.latest_extension_scan = observation.freshness.filter(|_| {
+            observation.pose.is_some() && observation.extension_frame
+        });
         if let Some(pose) = observation.pose {
             self.latest_posed = Some((observation.scan.clone(), pose));
         }
@@ -113,6 +182,14 @@ impl ScanQueue {
 
     pub fn latest_posed(&self) -> Option<(ViLaserScan, PoseView)> {
         self.latest_posed.clone()
+    }
+
+    pub fn latest_extension_scan(&self) -> Option<ScanFreshness> {
+        self.latest_extension_scan
+    }
+
+    pub fn latest_extension_scan_is_fresh(&self, clock: &Clock, observed: Option<ScanFreshness>) -> bool {
+        self.latest_extension_scan == observed && observed.is_some_and(|scan| scan.is_fresh(clock))
     }
 }
 
@@ -131,7 +208,6 @@ pub struct Handles {
     /// **核の Mutex とは別**: solve 中も scan から更新され続ける必要がある。
     pub localizer: Mutex<Loc>,
     pub scan_queue: Mutex<ScanQueue>,
-    pub recovery_scan: Mutex<Option<Arc<TimedScan>>>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
     /// 直接ゴールやスタンドアロンアクションの表示専用経路 (`plan`)。
@@ -205,7 +281,6 @@ impl Handles {
             latest_pose: &self.latest_pose,
             localizer: &self.localizer,
             scan_queue: &self.scan_queue,
-            recovery_scan: &self.recovery_scan,
             clock: &self.est_clock,
             cmd_pub: &self.cmd_pub,
             plan_pub: if with_plan { self.plan_pub.as_ref() } else { None },
@@ -223,7 +298,6 @@ pub struct FollowCtx<'a> {
     pub latest_pose: &'a PoseSlot,
     pub localizer: &'a Mutex<Loc>,
     pub scan_queue: &'a Mutex<ScanQueue>,
-    pub recovery_scan: &'a Mutex<Option<Arc<TimedScan>>>,
     pub clock: &'a Clock,
     pub cmd_pub: &'a Publisher<geometry_msgs::msg::Twist>,
     /// 表示専用の経路。None なら出さない (`follow_path` 構成では BT 側の

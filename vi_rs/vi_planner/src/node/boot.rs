@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 
 use vi_lib::bridge::{
-    downsample_occupancy, downsample_occupancy_optimistic, occupancy_view_to_vi_grid,
+    downsample_occupancy, downsample_occupancy_optimistic, extend_planning_grid, occupancy_view_to_vi_grid,
     OccupancyGridView,
 };
-use vi_lib::solvers::U64Solver;
+use vi_lib::solvers::{frontier2d_sparse_compact::CompactOutputLayout, U64Solver};
 use vi_lib::static_costmap::StaticCostmap;
 use vi_lib::value_iterator::goal_region_spreads;
 use vi_lib::{LocalShape, LocalShapeConfig};
@@ -126,7 +126,6 @@ pub fn build_core(
     solver: U64Solver,
     map_msg: &nav_msgs::msg::OccupancyGrid,
     costs: Option<Vec<u8>>,
-    recovery_mask: Option<&nav_msgs::msg::OccupancyGrid>,
 ) -> Result<(PlannerCore, Loc, Option<Prefetcher>)> {
     let grid_view = OccupancyGridView {
         width: map_msg.info.width,
@@ -140,7 +139,7 @@ pub fn build_core(
     // 広域地図では map_scale がそのままメモリを決める。compact ソルバなら確定出力
     // 12 B/state を sink (mmap) に逃がし、追従はロボット近傍のパッチだけを密に起こす。
     let binary_grid = occupancy_view_to_vi_grid(&grid_view, params.unknown_as_obstacle);
-    let vi_grid = match params.downsample_policy.as_str() {
+    let mut vi_grid = match params.downsample_policy.as_str() {
         "optimistic" => downsample_occupancy_optimistic(&binary_grid, params.map_scale as i32),
         "conservative" => downsample_occupancy(&binary_grid, params.map_scale as i32),
         other => {
@@ -153,6 +152,28 @@ pub fn build_core(
         StaticCostmap::new(&binary_grid, pixels, params.map_scale as usize, params.costmap_multiplier)
             .map(Arc::new)
     }).transpose()?;
+    if params.map_extension_radius > 0.0 {
+        let q = &map_msg.info.origin.orientation;
+        if q.x != 0.0 || q.y != 0.0 || q.z != 0.0 || q.w.abs() != 1.0 {
+            return Err(anyhow!("map_extension_radius requires an axis-aligned map"));
+        }
+        if grid_view.data.len() != grid_view.width as usize * grid_view.height as usize {
+            return Err(anyhow!("map_extension_radius requires a complete occupancy grid"));
+        }
+        let scale = params.map_scale as usize;
+        let width = vi_grid.width as usize;
+        let (raw_w, raw_h) = (grid_view.width as usize, grid_view.height as usize);
+        extend_planning_grid(&mut vi_grid, params.map_extension_radius, |i| {
+            if static_costmap.as_ref().is_some_and(|map| map.no_entry(i)) {
+                return false;
+            }
+            let (x, y) = ((i % width) * scale, (i / width) * scale);
+            (y..(y + scale).min(raw_h)).all(|row| {
+                grid_view.data[row * raw_w + x..row * raw_w + (x + scale).min(raw_w)]
+                    .iter().all(|&cell| cell >= 0)
+            })
+        });
+    }
     // ゴール圏が 1 手の行き先の散らばりより小さいと、値がゴールから広がらず、solve は
     // 空の場で「収束」して機体はどこからも動けない。作業解像度と行動が決まったここで
     // 確かめ、黙って止まる代わりに理由と必要な半径を出して起動を止める。
@@ -308,7 +329,14 @@ pub fn build_core(
     // 19F を map_scale 2 で解いたときの実測は 654.8 MB (states 444.7 + orders 210.1) で、
     // 56 B/state だけで見積もると 4 割以上足りない。compact は確定出力 12 B/state だけ。
     let states_gb = nstates as f64 * 80.0 / 1e9;
-    let sink_gb = nstates as f64 * 12.0 / 1e9;
+    let compact_output_size = || {
+        CompactOutputLayout::measure(
+            &vi_grid,
+            static_costmap.as_deref(),
+            params.theta_cell_num as usize,
+        )
+    };
+    let output = use_compact.then(compact_output_size);
     // 先読みは価値関数を 2 本持つ (走っている点のと、次の点の)。密ならメモリ、
     // compact ならディスクがそのぶん要る。見積もりは常に 2 倍で語ること。
     let fields = if params.waypoint_prefetch { 2.0 } else { 1.0 };
@@ -330,18 +358,26 @@ pub fn build_core(
     );
     // sink の置き場と、そこを選んだ理由の 1 行はこの中で出る (明示指定 →
     // 空きメモリによる自動退避 → RAM)。密ソルバなら None。
-    let sink_dir = compact_sink_dir(params, solver, nstates);
+    let sink_dir = output.and_then(|size| {
+        eprintln!(
+            "vi_planner: compact output stores {} states (index {:.2} MB in RAM)",
+            size.states,
+            size.index_bytes as f64 / 1e6,
+        );
+        compact_sink_dir(params, size.bytes())
+    });
     if params.waypoint_prefetch {
         // 生きる場はちょうど 2 つ (走行中のと、次の) で頭打ちになる。新しい場を
         // 確保する前に必ず古いほうを手放しているため — 走行中の核は solve の前に
         // `cached = None`、先読みは注文を受ける前に採用待ちを捨てる。
+        let field_gb = output.map_or(states_gb, |size| size.bytes() as f64 / 1e9);
         eprintln!(
             "vi_planner: waypoint prefetch on ({} threads) — {} for {:.2} GB \
              (2 x {:.2} GB: the goal being driven to, and the next one)",
             params.waypoint_prefetch_threads.max(1),
-            if use_compact { "budget the sink directory" } else { "budget RAM" },
-            if use_compact { sink_gb * 2.0 } else { states_gb * 2.0 },
-            if use_compact { sink_gb } else { states_gb },
+            if use_compact { "budget compact output" } else { "budget RAM" },
+            field_gb * 2.0,
+            field_gb,
         );
     }
     // 密の見積もりが**いまの空きメモリ**を超えたら起動を止める。ここまで来れば
@@ -362,13 +398,15 @@ pub fn build_core(
                 ""
             };
             if need_gb > avail_gb {
+                let compact_gb = compact_output_size().bytes() as f64 / 1e9;
                 return Err(anyhow!(
                     "the dense value function needs {need_gb:.2} GB (states + sweep_orders) for \
                      {nstates} states{doubled}, but only {avail_gb:.2} GB is available on this \
                      machine.\n\
                      Raise map_scale (halving the resolution quarters this), free memory, or \
                      switch to solver: frontier2d_sparse_compact (+ compact_sink_dir), which \
-                     keeps only {sink_gb:.2} GB of finalized output and hydrates a small patch \
+                     uses {compact_gb:.2} GB of output storage per field (including the index) \
+                     and hydrates a small patch \
                      around the robot for following. The local -> global feedback (global_sweep) \
                      works there too — it repairs the sink tile by tile instead of sweeping a \
                      full `states` array."
@@ -436,6 +474,7 @@ pub fn build_core(
         scan_penalty_radius: params.scan_penalty_radius,
         scan_penalty: params.scan_penalty as u64,
         scan_collision_radius: params.scan_collision_radius,
+        map_extension: params.map_extension_radius > 0.0,
         solver,
         max_solve_iter: MAX_SOLVE_ITER,
         solve_chunk: SOLVE_CHUNK,
@@ -501,38 +540,14 @@ pub fn build_core(
         Prefetcher::spawn(build.clone(), cfg)
     });
     let mut core = PlannerCore::new(build, cfg);
-    if params.boundary_recovery_enabled() {
-        let origin = &map_msg.info.origin.orientation;
-        if origin.x != 0.0 || origin.y != 0.0 || origin.z != 0.0 || origin.w.abs() != 1.0 {
-            return Err(anyhow!("boundary recovery requires an axis-aligned map"));
-        }
-        if let Some(mask) = recovery_mask {
-            if mask.header.frame_id != map_msg.header.frame_id
-                || mask.info.width != map_msg.info.width
-                || mask.info.height != map_msg.info.height
-                || mask.info.resolution != map_msg.info.resolution
-                || mask.info.origin != map_msg.info.origin
-            {
-                return Err(anyhow!("boundary recovery mask geometry must match the selected map"));
-            }
-        }
-        let mut physical = occupancy_view_to_vi_grid(&grid_view, true);
-        physical.data.clone_from(&map_msg.data);
-        core = core.with_boundary_recovery(
-            physical, recovery_mask.map(|mask| mask.data.as_slice()), params.boundary_recovery_radius_m,
-        ).ok_or_else(|| anyhow!(
-            "invalid boundary recovery mask, or band exceeds 128 cells or 8 million states"
-        ))?;
-    }
     if let Some(pf) = prefetch.clone() {
         core = core.with_prefetch(pf);
     }
     Ok((core, localizer, prefetch))
 }
 
-/// compact 経路の確定出力 (`nstates × 12 B`) の置き場を決める。
+/// compact 経路の確定出力の置き場を決める。容量判定には常駐する索引も含める。
 ///
-/// - compact 以外のソルバでは常に `None` (使われない)。
 /// - `compact_sink_dir` が明示されていればそれを使う。
 /// - 未指定なら `compact_ram_limit_mb` に収まるかで決め、収まらなければ
 ///   `/tmp/vi_planner_sink` へ逃がす。小メモリ機で黙って GB 級の `RamSink` を
@@ -542,11 +557,7 @@ pub fn build_core(
 /// 追従はパッチを置き直すたびに sink を読むので (10Hz の制御ループ)、SD カード上の
 /// sink は追従の遅延に直結する。逃がす先はできるだけ速い実ディスクを
 /// `compact_sink_dir` で明示すること。
-fn compact_sink_dir(params: &Params, solver: U64Solver, nstates: usize) -> Option<PathBuf> {
-    if !solver.caps().out_of_core {
-        return None;
-    }
-    let bytes = nstates as u64 * 12;
+fn compact_sink_dir(params: &Params, bytes: u64) -> Option<PathBuf> {
     if !params.compact_sink_dir.is_empty() {
         let dir = PathBuf::from(&params.compact_sink_dir);
         eprintln!(

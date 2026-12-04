@@ -38,6 +38,7 @@ use crate::msg::{LaserScan, OccupancyGrid, Quaternion};
 mod adaptive;
 mod grid;
 mod estimator;
+mod whole_map;
 
 pub use adaptive::AdaptiveLocalizer;
 pub use grid::GridLocalizer;

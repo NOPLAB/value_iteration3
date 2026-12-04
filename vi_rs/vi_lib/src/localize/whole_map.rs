@@ -1,12 +1,12 @@
 //! Ordinary localizer operations for the whole-map estimator.
-use super::Belief;
+use super::Localizer;
+use crate::belief::Belief;
 use crate::bridge::PoseView;
-use crate::localize::Localizer;
 use crate::msg::{LaserScan, OccupancyGrid};
 
 impl Localizer for Belief {
     fn name(&self) -> &'static str {
-        if self.cfg.viterbi { "viterbi" } else { "belief" }
+        self.estimator_name()
     }
 
     fn set_pose(&mut self, pose: PoseView) {

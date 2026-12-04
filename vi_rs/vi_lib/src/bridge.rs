@@ -108,6 +108,53 @@ pub fn downsample_occupancy_optimistic(grid: &OccupancyGrid, scale: i32) -> Occu
     downsample(grid, scale, true)
 }
 
+/// Extend the planning state space by a Euclidean radius around the original free cells.
+/// `eligible` rejects unknown or explicitly forbidden cells in the source map.
+pub fn extend_planning_grid(
+    grid: &mut OccupancyGrid,
+    radius_m: f64,
+    eligible: impl Fn(usize) -> bool,
+) {
+    let radius = radius_m / grid.resolution;
+    if !radius.is_finite() || radius < 1.0 - 1e-6 {
+        return;
+    }
+    let (width, height) = (grid.width, grid.height);
+    let reach = (radius.ceil() as i32).min(width.max(height));
+    let limit = radius + 1e-6;
+    let offsets: Vec<_> = (-reach..=reach)
+        .flat_map(|dy| (-reach..=reach).map(move |dx| (dx, dy)))
+        .filter(|&(dx, dy)| f64::from(dx).hypot(f64::from(dy)) <= limit)
+        .collect();
+    let index = |x, y| {
+        if (0..width).contains(&x) && (0..height).contains(&y) {
+            Some((y as usize) * (width as usize) + x as usize)
+        } else {
+            None
+        }
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let i = y as usize * width as usize + x as usize;
+            if grid.data[i] != 0 || !eligible(i) {
+                continue;
+            }
+            if [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dy)| {
+                index(x + dx, y + dy).is_none_or(|n| grid.data[n] == 0)
+            }) {
+                continue;
+            }
+            for &(dx, dy) in &offsets {
+                if let Some(n) = index(x + dx, y + dy) {
+                    if grid.data[n] == 100 && eligible(n) {
+                        grid.data[n] = crate::state::MAP_EXTENSION;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 両ダウンサンプルの共通本体。ブロック内に述語 (`optimistic`: free==0 が 1 つでも /
 /// 保守: 非 free が 1 つでも) を満たすセルがあるかで出力セルを決める。
 fn downsample(grid: &OccupancyGrid, scale: i32, optimistic: bool) -> OccupancyGrid {

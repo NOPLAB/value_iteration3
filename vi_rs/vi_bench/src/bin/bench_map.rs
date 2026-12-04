@@ -59,7 +59,8 @@ use vi_bench::params::{canonical_actions, MAX_ACTION_FW_M, N_THETA};
 use vi_bench::pgm::{self, Occupancy, PgmMap};
 use vi_lib::params::{MAX_COST, PROB_BASE};
 use vi_lib::solvers::frontier2d_sparse_compact::{
-    default_threads, mapped_goal_cell_count, solve_compact_mapped, CompactSink, MmapSink, RamSink,
+    default_threads, mapped_goal_cell_count, solve_compact_mapped, CompactOutputLayout, CompactSink,
+    MmapSink, RamSink,
 };
 use vi_lib::solvers::{solve, U64SolveStats, U64Solver, REACH_THRESH as REACH};
 use vi_lib::{Action, OccupancyGrid, Quaternion, State, ValueIterator};
@@ -446,7 +447,9 @@ fn main() -> ExitCode {
         let stats = match solver {
             U64Solver::Frontier2DSparseCompact { band } => {
                 let bo = if band == 0 { None } else { Some(band) };
-                let nstates = states as usize; // ow·oh·nt（vi.states を作らない）。
+                let layout = CompactOutputLayout::new(&grid, None, THETA_CELL_NUM as usize);
+                let nstates = layout.states();
+                eprintln!("  output stores {nstates} states");
                 let nthreads = default_threads();
                 // mapped 経路: states（O(total)）を確保せず、マップ + ゴールから直接解く。出力は
                 // sink（--compact-out-dir でディスク mmap、なければ RAM）に確定。
@@ -471,21 +474,18 @@ fn main() -> ExitCode {
                         &std::sync::atomic::AtomicBool::new(false),
                     )
                 };
-                let (s, sink): (_, Box<dyn CompactSink>) = if let Some(dir) = &args.compact_out_dir {
+                let mut sink = if let Some(dir) = args.compact_out_dir.as_ref().filter(|_| nstates != 0) {
                     eprintln!(
                         "  output: disk mmap at {} ({} states, ~{:.2} GB on disk)",
                         dir.display(),
                         nstates,
                         nstates as f64 * 12.0 / 1e9,
                     );
-                    let mut sink = MmapSink::new(dir, nstates).expect("create mmap output sink");
-                    let st = run(&mut sink);
-                    (st, Box::new(sink))
+                    layout.pack(MmapSink::new(dir, nstates).expect("create mmap output sink"))
                 } else {
-                    let mut sink = RamSink::new(nstates);
-                    let st = run(&mut sink);
-                    (st, Box::new(sink))
+                    layout.pack(RamSink::new(nstates))
                 };
+                let s = run(sink.as_mut());
                 eprintln!(
                     "  memory: resident_blocks_peak={}/{} ({:.1} MB)  freed_blocks={}  resident_cols_peak={}/{}  map_floor={:.1} MB",
                     s.peak_resident_blocks,

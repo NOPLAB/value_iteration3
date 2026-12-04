@@ -27,14 +27,11 @@ pub struct Params {
     pub solver: String,
     pub theta_cell_num: i64,
     pub map_penalty_radius: f64,
+    pub map_extension_radius: f64,
     pub map_penalty: i64,
     /// Scan hit band radius [m], followed by its integer cost strength.
     pub scan_penalty_radius: f64,
     pub scan_collision_radius: f64,
-    pub boundary_recovery_radius_m: f64,
-    pub boundary_recovery_mask_topic: String,
-    pub boundary_recovery_scan_frame: String,
-    pub boundary_recovery_blind_rear_deg: f64,
     pub scan_penalty: i64,
     pub goal_margin_radius: f64,
     pub goal_plan_radius: f64,
@@ -153,12 +150,6 @@ pub struct Params {
     pub cost_drawing_threshold: i64,
 }
 
-impl Params {
-    pub fn boundary_recovery_enabled(&self) -> bool {
-        self.follow && self.localizer == "external" && self.boundary_recovery_radius_m > 0.0
-    }
-}
-
 pub fn read_params(node: &Node) -> Result<Params> {
     macro_rules! p {
         ($name:literal, $ty:ty, $default:expr) => {
@@ -216,16 +207,10 @@ pub fn read_params(node: &Node) -> Result<Params> {
         solver: p!("solver", Arc<str>, "frontier2d_sparse".into()).to_string(),
         theta_cell_num: p!("theta_cell_num", i64, 60),
         map_penalty_radius: p!("map_penalty_radius", f64, 0.2),
+        map_extension_radius: p!("map_extension_radius", f64, 0.0),
         map_penalty: p!("map_penalty", i64, 10_000),
         scan_penalty_radius: p!("scan_penalty_radius", f64, 0.1),
         scan_collision_radius: p!("scan_collision_radius", f64, 0.2),
-        boundary_recovery_radius_m: p!("boundary_recovery_radius_m", f64, 0.0),
-        boundary_recovery_mask_topic: p!("boundary_recovery_mask_topic", Arc<str>, "".into())
-            .to_string(),
-        boundary_recovery_scan_frame: p!(
-            "boundary_recovery_scan_frame", Arc<str>, "base_footprint".into()
-        ).to_string(),
-        boundary_recovery_blind_rear_deg: p!("boundary_recovery_blind_rear_deg", f64, 0.0),
         scan_penalty: p!("scan_penalty", i64, 10_000),
         goal_margin_radius: p!("goal_margin_radius", f64, 0.3),
         goal_plan_radius: p!("goal_plan_radius", f64, 0.0),
@@ -497,22 +482,6 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
     if !p.scan_collision_radius.is_finite() || p.scan_collision_radius < 0.0 {
         return Err(anyhow!("scan_collision_radius must be finite and nonnegative"));
     }
-    let radius = p.boundary_recovery_radius_m;
-    if !(0.0..=5.0).contains(&radius) {
-        return Err(anyhow!("boundary_recovery_radius_m must be between 0 and 5 m"));
-    }
-    if !(0.0..=180.0).contains(&p.boundary_recovery_blind_rear_deg) {
-        return Err(anyhow!("boundary_recovery_blind_rear_deg must be between 0 and 180 degrees"));
-    }
-    if p.boundary_recovery_enabled() && (p.scan_collision_radius == 0.0
-        || p.boundary_recovery_scan_frame.is_empty() || p.follow_controller != "greedy"
-        || p.external_pose_max_age_sec <= 0.0 || p.map_clear_from_scan)
-    {
-        return Err(anyhow!(
-            "boundary recovery requires greedy, scan_collision_radius > 0, a base-frame scan, \
-             external_pose_max_age_sec > 0 and map_clear_from_scan: false"
-        ));
-    }
     if p.map_scale < 1 {
         return Err(anyhow!("map_scale must be >= 1, got {}", p.map_scale));
     }
@@ -538,6 +507,9 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
     }
     if !p.map_penalty_radius.is_finite() || p.map_penalty_radius < 0.0 {
         return Err(anyhow!("map_penalty_radius must be finite and >= 0"));
+    }
+    if !(0.0..=5.0).contains(&p.map_extension_radius) {
+        return Err(anyhow!("map_extension_radius must be between 0 and 5 m"));
     }
     if !(0..=1_000_000_000).contains(&p.map_penalty) {
         return Err(anyhow!("map_penalty must be an integer in [0, 1000000000]"));
@@ -639,6 +611,23 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
             {
                 return Err(anyhow!("near-goal actions need at least one allowed translation and one excluded action"));
             }
+        }
+    }
+    if p.map_extension_radius > 0.0 {
+        if !matches!(solver, U64Solver::Frontier2DSparseCompact { .. }) {
+            return Err(anyhow!("map_extension_radius requires frontier2d_sparse_compact"));
+        }
+        if p.map_scale > 1 && p.downsample_policy != "conservative" {
+            return Err(anyhow!("map_extension_radius requires conservative downsampling"));
+        }
+        if p.follow_controller != "greedy" || p.scan_collision_radius == 0.0
+            || p.map_clear_from_scan || p.external_pose_max_age_sec <= 0.0
+            || p.localizer != "external" || !p.unknown_as_obstacle
+        {
+            return Err(anyhow!(
+                "map_extension_radius requires greedy, a nonzero scan collision radius, \
+                 stamped external poses, unknown_as_obstacle: true and map_clear_from_scan: false"
+            ));
         }
     }
     // 能動的再定位は判別点を出せる推定器 (adaptive) と密経路が要る。ここで

@@ -23,6 +23,9 @@ use crate::action::Action;
 use crate::msg::OccupancyGrid;
 use crate::params::MAX_COST;
 use crate::state::State;
+
+mod output;
+pub use output::{CompactOutputLayout, CompactOutputSize};
 use crate::value_iterator::{final_t, final_xy, ValueIterator};
 
 use super::frontier2d_fused::{action_cost_fused, CpCells, Geom, UNREACHED};
@@ -32,6 +35,8 @@ use super::frontier2d_sparse::rot_dilate;
 use super::{displacement, Frontier2D};
 use crate::planner::{CompactPolicy, PolicyView};
 use crate::solvers::observe::{NullObserver, SolveFlow, SolveObserver, SolveProbe};
+
+pub use crate::planner::CompactSink;
 
 /// compact が per-state に読む情報の抽象源。O(total) の `states` 配列を常駐させる `SliceSource` と、
 /// マップから 2D の free/penalty（θ 非依存）＋ ゴール近傍の final 集合だけを保持する `MapSource` を
@@ -54,6 +59,7 @@ pub(crate) trait StateSource {
     fn for_each_seed(&self, f: &mut dyn FnMut(i32, i32, i32));
     /// free な (ix,iy) を列挙する（2D、n_eval 算出用）。
     fn for_each_free(&self, f: &mut dyn FnMut(i32, i32));
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32));
     /// 源自身の常駐ヒープバイト数（O(nx·ny) 床の計測用）。states 借用の SliceSource は
     /// 自前確保がないので 0。
     fn floor_bytes(&self) -> u64 {
@@ -126,6 +132,14 @@ impl StateSource for SliceSource<'_> {
             }
         }
     }
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32)) {
+        for column in self.states.chunks_exact(self.nt as usize) {
+            let s = &column[0];
+            if s.free && s.extended {
+                f(s.ix, s.iy);
+            }
+        }
+    }
 }
 
 /// マップから 2D の free/penalty とゴール近傍の final 集合だけを構築する源（O(nx·ny) メモリ）。
@@ -140,6 +154,7 @@ pub(crate) struct MapSource<'a> {
     nt: i32,
     /// (ix,iy) の free（`map.data==0`）。線形 xy 順で 64 セル/語のビットセット。
     free_bits: Vec<u64>,
+    map: &'a OccupancyGrid,
     /// (ix,iy) の `penalty`（local_penalty=0）のコードブック索引。値本体は `pen_table`。
     pen_code: Vec<u8>,
     /// penalty の distinct 値表（`pen_code` が索引）。
@@ -154,7 +169,7 @@ impl<'a> MapSource<'a> {
     /// マップ + 設定済み `vi`（geometry/goal、states は不要）から構築する。`safety_radius` /
     /// `safety_radius_penalty` は本家 penalty 式の引数（vi には保持されないので明示的に受ける）。
     pub(crate) fn build(
-        map: &OccupancyGrid,
+        map: &'a OccupancyGrid,
         vi: &ValueIterator,
         safety_radius: f64,
         safety_radius_penalty: f64,
@@ -172,7 +187,7 @@ impl<'a> MapSource<'a> {
             for x in 0..nx {
                 let s = State::from_occupancy(x, y, 0, map, margin, safety_radius_penalty, nx);
                 let i = (y * nx + x) as usize;
-                let free = s.free && !costs.is_some_and(|layer| layer.no_entry(i));
+                let free = output::traversable(map.data[i], costs, i);
                 if free {
                     free_bits[i >> 6] |= 1u64 << (i & 63);
                 }
@@ -195,9 +210,9 @@ impl<'a> MapSource<'a> {
         }
         let finals = compute_finals(vi, |ix, iy| {
             let i = (iy * nx + ix) as usize;
-            (free_bits[i >> 6] >> (i & 63)) & 1 == 1
+            map.data[i] == 0 && (free_bits[i >> 6] >> (i & 63)) & 1 == 1
         });
-        Self { nx, ny, nt, free_bits, pen_code, pen_table, costs, max_pen, finals }
+        Self { nx, ny, nt, free_bits, map, pen_code, pen_table, costs, max_pen, finals }
     }
     #[inline]
     fn xy(&self, ix: i32, iy: i32) -> usize {
@@ -246,6 +261,16 @@ impl StateSource for MapSource<'_> {
             for ix in 0..self.nx {
                 if self.free(ix, iy) {
                     f(ix, iy);
+                }
+            }
+        }
+    }
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32)) {
+        for (i, &cell) in self.map.data.iter().enumerate() {
+            if cell == crate::state::MAP_EXTENSION {
+                let i = i as i32;
+                if self.free(i % self.nx, i / self.nx) {
+                    f(i % self.nx, i / self.nx);
                 }
             }
         }
@@ -324,11 +349,12 @@ struct Block {
 ///
 /// パディング済みフラット座標（`Geom`、`cp[it + (ix+mx)·nt + (iy+my)·row_stride]`）を
 /// `chunk = BLOCK_ROWS·row_stride` ごとの行ブロックへ分割。`blocks[b]` は frontier 到達時に
-/// `ensure_block` で states から遅延構築し、interior-final になったら `evict_block` で `None` に
+/// `ensure_block` で states から遅延構築し、周囲まで確定したら `evict_completed_near` で `None` に
 /// 落として解放する。ブロック単位 metadata（`n_eval`/`n_final`/`evicted`）は確保/退避をまたいで
 /// 残すため並列 Vec で保持する。gather は flat 索引を `(block, offset)` に分解して読む。
 pub(crate) struct BlockStore {
     blocks: Vec<Option<Block>>,
+    extended_columns: Vec<u64>,
     /// ブロックごとの eval_ok セル数（構築前に states スキャンで確定）。
     n_eval: Vec<usize>,
     /// ブロックごとの final 化済み eval_ok セル数。`n_final == n_eval` で全 final。
@@ -355,6 +381,14 @@ impl CpCells for BlockStore {
         debug_assert!(!self.evicted[b], "read from evicted block {b}");
         self.blocks[b].as_ref().expect("block not allocated").cp[i - b * self.chunk]
     }
+    #[inline]
+    fn extended(&self, i: usize) -> bool {
+        extension_bit(&self.extended_columns, i / self.nt as usize)
+    }
+}
+
+fn extension_bit(columns: &[u64], index: usize) -> bool {
+    columns.get(index / 64).is_some_and(|bits| bits & (1 << (index % 64)) != 0)
 }
 
 impl BlockStore {
@@ -377,8 +411,17 @@ impl BlockStore {
         });
         let n_eval: Vec<usize> = acc.into_iter().map(|v| v as usize).collect();
         let max_pen = src.max_pen();
+        let mut extended_columns = Vec::new();
+        src.for_each_extension(&mut |ix, iy| {
+            if extended_columns.is_empty() {
+                extended_columns.resize((n_pad / g.nt as usize).div_ceil(64), 0);
+            }
+            let index = (g.pad_col(ix, iy) / nt) as usize;
+            extended_columns[index / 64] |= 1 << (index % 64);
+        });
         Self {
             blocks: (0..nblk).map(|_| None).collect(),
+            extended_columns,
             n_final: vec![0; nblk],
             evicted: vec![false; nblk],
             n_eval,
@@ -479,10 +522,29 @@ impl BlockStore {
         self.n_final[b] == self.n_eval[b]
     }
 
-    /// ブロック `b` を退避（cp/pen/eval/fin を解放）。metadata は近傍判定用に残す。
-    fn evict_block(&mut self, b: usize) {
-        self.blocks[b] = None;
-        self.evicted[b] = true;
+    /// この波で確定したブロックの近傍から、周囲まで確定済みの常駐ブロックを退避する。
+    /// 新たに退避可能なブロックは、今回確定した列から ±halo 以内に限られる。
+    fn evict_completed_near(&mut self, touched: &mut Vec<usize>, halo: usize) -> u64 {
+        touched.sort_unstable();
+        touched.dedup();
+        let nb = self.nblocks();
+        let mut candidates: Vec<_> = touched
+            .iter()
+            .flat_map(|&b| b.saturating_sub(halo)..=(b + halo).min(nb - 1))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut freed = 0;
+        for b in candidates {
+            if self.blocks[b].is_some()
+                && (b.saturating_sub(halo)..=(b + halo).min(nb - 1)).all(|k| self.block_full(k))
+            {
+                self.blocks[b] = None;
+                self.evicted[b] = true;
+                freed += 1;
+            }
+        }
+        freed
     }
 
     fn nblocks(&self) -> usize {
@@ -535,6 +597,8 @@ impl BlockStore {
             cp,
             pen,
             eval,
+            extended_columns: &self.extended_columns,
+            nt: self.nt as usize,
             row_bits,
             col_mask: (1 << row_bits) - 1,
             cols_per_row: self.row_stride / self.nt as usize,
@@ -588,6 +652,8 @@ struct AtomicCpView<'a> {
     pen: Vec<&'a [u64]>,
     /// 列単位の eval_ok θ ビットマスク配列。
     eval: Vec<&'a [u64]>,
+    extended_columns: &'a [u64],
+    nt: usize,
     row_bits: u32,
     col_mask: usize,
     cols_per_row: usize,
@@ -606,6 +672,15 @@ impl CpCells for AtomicCpView<'_> {
     #[inline(always)]
     fn get(&self, i: usize) -> u64 {
         self.cp[i >> self.row_bits][i & self.col_mask].load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn extended(&self, i: usize) -> bool {
+        if self.extended_columns.is_empty() {
+            return false;
+        }
+        let col = (i & self.col_mask) / self.nt;
+        let row = i >> self.row_bits;
+        extension_bit(self.extended_columns, row * self.cols_per_row + col)
     }
 }
 
@@ -759,17 +834,6 @@ fn finalize_column(
     let base = orig_index(ix, iy, 0, nx, nt); // orig(it=0)
     sink.write_column(base, &buf_v, &buf_a);
     cnt
-}
-
-/// 確定出力（value, policy）の格納先を抽象化する sink。finalize 時に列単位で書き込み、
-/// write_back 時に orig 単位で読む。RAM 実装（`RamSink`）と、呼び出し側のディスク mmap 実装
-/// （`vi_bench::MmapSink`）を差し替えられる。これで出力の O(total) RAM をディスクへ外せる
-/// （巨大マップ対応）。vi_lib は依存軽量なので mmap 実装はここには置かない。
-pub trait CompactSink {
-    /// 連続 orig 範囲 `[base, base+values.len())` へ value/action を書く（列の全 θ を 1 回で）。
-    fn write_column(&mut self, base: usize, values: &[u64], actions: &[i32]);
-    /// orig セルの (value, action) を読む。action<0 は None。
-    fn read(&self, orig: usize) -> (u64, i32);
 }
 
 /// 既定の RAM 実装（2 本の `Vec`）。未書き込みセル（到達不能/パディング）は `(MAX_COST, -1)`。
@@ -1442,34 +1506,7 @@ fn solve_compact_core(
         }
         live.retain(|&i| !col_final[i]);
 
-        // ── 退避: finalize 列の近傍ブロック（±halo）のうち interior-final のものを解放。 ──
-        // ブロック b が新たに退避可能になるのは b±halo の最後の非 full ブロックが full 化した瞬間 =
-        // b±halo 内の列が finalize した波。その列の b_col は b±halo に入る ⟺ b は b_col±halo に入る
-        // ので、touched_blocks±halo を候補にすれば取りこぼさない（健全性は元の全走査と同一）。
-        if !touched_blocks.is_empty() {
-            let nb = store.nblocks();
-            touched_blocks.sort_unstable();
-            touched_blocks.dedup();
-            let mut cand: Vec<usize> = Vec::new();
-            for &b in &touched_blocks {
-                let lo = b.saturating_sub(halo_blocks);
-                let hi = (b + halo_blocks).min(nb - 1);
-                cand.extend(lo..=hi);
-            }
-            cand.sort_unstable();
-            cand.dedup();
-            for b in cand {
-                if store.evicted[b] || store.blocks[b].is_none() {
-                    continue; // 退避済み or 未確保（空/パディング）は対象外。
-                }
-                let lo = b.saturating_sub(halo_blocks);
-                let hi = (b + halo_blocks).min(nb - 1);
-                if (lo..=hi).all(|k| store.block_full(k)) {
-                    store.evict_block(b);
-                    freed_blocks += 1;
-                }
-            }
-        }
+        freed_blocks += store.evict_completed_near(&mut touched_blocks, halo_blocks);
 
         peak_resident_blocks = peak_resident_blocks.max(store.resident_blocks() as u64);
         peak_resident_block_bytes = peak_resident_block_bytes.max(store.resident_bytes());
