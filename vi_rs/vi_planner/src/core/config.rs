@@ -36,8 +36,8 @@ impl BuildParams {
 }
 
 /// アウトオブコア (compact) 経路の確定出力の置き場。`None` = RAM (`RamSink`)、
-/// `Some(dir)` = そのディレクトリ上の mmap ファイル。必要量は
-/// `nx·ny·theta_cell_num × 12 B` なので、小メモリ機ではディスクに逃がす。
+/// `Some(dir)` = そのディレクトリ上の mmap ファイル。疎な地図では通行可能な
+/// セルの値と行動だけを格納し、座標索引は RAM に置く。
 pub type SinkDir = Option<std::path::PathBuf>;
 
 /// compact 出力を solve ごとに使い捨てのディレクトリ (`<dir>/gen<N>`) へ置くための

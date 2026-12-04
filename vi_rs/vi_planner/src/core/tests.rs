@@ -691,6 +691,41 @@ fn compact_with_mmap_sink_follows() {
 }
 
 #[test]
+fn compact_mmap_does_not_allocate_states_for_blocked_cells() {
+    let dir = std::env::temp_dir().join(format!("vi_compact_blocked_{}", std::process::id()));
+    let cfg = PlanConfig {
+        compact_sink_dir: Some(dir.clone()),
+        compact_sink_gen: Some(Arc::new(AtomicU64::new(0))),
+        ..cfg_compact()
+    };
+    let mut build = build(64);
+    let mut pixels = vec![0; 64 * 64];
+    for (row, costs) in build.grid.data.chunks_exact_mut(64).zip(pixels.chunks_exact_mut(64)) {
+        row[61] = -1;
+        row[62] = 100;
+        costs[63] = vi_lib::static_costmap::NO_ENTRY;
+    }
+    build.static_costmap = Some(Arc::new(
+        vi_lib::static_costmap::StaticCostmap::new(&build.grid, pixels, 1, 0.0).expect("costmap"),
+    ));
+    let stored_states = 61 * 64 * u64::try_from(build.theta_cell_num).expect("positive headings");
+    let mut core = PlannerCore::new(build, cfg);
+    let cancel = AtomicBool::new(false);
+    core.prepare_goal(pose(2.0, 2.0, 0.0), &cancel).expect("solve");
+    let sink_dir = dir.join("gen0");
+    assert_eq!(
+        std::fs::metadata(sink_dir.join("compact_value.bin")).expect("value file").len(),
+        stored_states * 8,
+    );
+    assert_eq!(
+        std::fs::metadata(sink_dir.join("compact_action.bin")).expect("action file").len(),
+        stored_states * 4,
+    );
+    drop(core);
+    std::fs::remove_dir(dir).expect("drop removes the sink generation");
+}
+
+#[test]
 fn plans_and_caches_for_same_goal() {
     let mut core = PlannerCore::new(build(64), cfg());
     let cancel = AtomicBool::new(false);

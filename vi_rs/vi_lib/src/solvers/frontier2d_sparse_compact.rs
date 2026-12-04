@@ -23,6 +23,9 @@ use crate::action::Action;
 use crate::msg::OccupancyGrid;
 use crate::params::MAX_COST;
 use crate::state::State;
+
+mod output;
+pub use output::{CompactOutputLayout, CompactOutputSize};
 use crate::value_iterator::{final_t, final_xy, ValueIterator};
 
 use super::frontier2d_fused::{action_cost_fused, CpCells, Geom, UNREACHED};
@@ -174,7 +177,7 @@ impl<'a> MapSource<'a> {
             for x in 0..nx {
                 let s = State::from_occupancy(x, y, 0, map, margin, safety_radius_penalty, nx);
                 let i = (y * nx + x) as usize;
-                let free = s.free && !costs.is_some_and(|layer| layer.no_entry(i));
+                let free = output::traversable(map.data[i], costs, i);
                 if free {
                     free_bits[i >> 6] |= 1u64 << (i & 63);
                 }
