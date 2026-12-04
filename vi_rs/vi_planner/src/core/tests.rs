@@ -7,7 +7,7 @@ use vi_lib::{LocalShape, LocalShapeConfig};
 use vi_lib::params::{MAX_COST, PROB_BASE_BIT};
 use vi_lib::solvers::frontier2d_sparse_compact::{CompactSink, RamSink};
 
-mod boundary_escape;
+mod map_extension;
 
 const RES: f64 = 0.05;
 
@@ -1324,7 +1324,7 @@ fn decide_borrows_action_from_neighbors() {
         follow: strict_follow,
         global: global::Manager::default(),
         scan_collision: ScanCollision::default(),
-        boundary_recovery: None,
+        has_map_extension: false,
         running_action: Mutex::new(None),
     };
     assert_eq!(strict_core.decide(on_obstacle), Decision::NoAction);
@@ -1344,7 +1344,7 @@ fn decide_borrows_action_from_neighbors() {
         follow: relaxed_follow,
         global: global::Manager::default(),
         scan_collision: ScanCollision::default(),
-        boundary_recovery: None,
+        has_map_extension: false,
         running_action: Mutex::new(None),
     };
     assert!(matches!(relaxed_core.decide(on_obstacle), Decision::Action { .. }));

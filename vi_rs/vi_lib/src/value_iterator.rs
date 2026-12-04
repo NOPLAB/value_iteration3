@@ -306,6 +306,7 @@ impl ValueIterator {
             let x0 = s.ix as f64 * xy_res + ox;
             let y0 = s.iy as f64 * xy_res + oy;
             s.final_state = s.free
+                && !s.extended
                 && final_xy(x0, y0, xy_res, gx, gy, r2)
                 && final_t(s.it, t_res, gt, gm);
         }
@@ -340,7 +341,7 @@ impl ValueIterator {
                 });
                 for it in 0..nt {
                     let s = &mut self.states[to_index_raw(ix, iy, it, nx, nt) as usize];
-                    s.final_state = near && s.free;
+                    s.final_state = near && s.free && !s.extended;
                     s.total_cost = if s.final_state { 0 } else { MAX_COST };
                     s.local_penalty = 0;
                     s.optimal_action = None;
@@ -676,7 +677,7 @@ fn action_cost<const REJECT_UNREACHED: bool>(
         }
         let it = (tran.dit + cell_num_t) % cell_num_t;
         let after = &states[to_index_raw(ix, iy, it, cell_num_x, cell_num_t) as usize];
-        if !after.free {
+        if !after.free || (after.extended && !s.extended) {
             return MAX_COST;
         }
         let weight = tran.prob as u64;

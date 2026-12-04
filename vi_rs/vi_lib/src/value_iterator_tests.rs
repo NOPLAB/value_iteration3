@@ -165,6 +165,7 @@ fn mk_state(ix: i32, iy: i32, it: i32, free: bool, total: u64, penalty: u64) -> 
         iy,
         it,
         free,
+        extended: false,
         final_state: false,
         optimal_action: None,
     }

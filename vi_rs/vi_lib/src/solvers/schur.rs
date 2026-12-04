@@ -329,6 +329,7 @@ impl TileVi {
                         iy,
                         it,
                         free: false,
+                        extended: false,
                         final_state: false,
                         optimal_action: None,
                     });

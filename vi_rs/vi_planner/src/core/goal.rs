@@ -85,7 +85,7 @@ impl PlannerCore {
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<SolveStats, PlanError> {
         let target = PathPose { x: goal.x, y: goal.y, yaw: goal.yaw_rad };
-        if !self.permits_segment(target, target) {
+        if self.in_map_extension(goal) || !self.permits_segment(target, target) {
             return Err(PlanError::NoGoalStates);
         }
         let goal_t_deg = yaw_to_goal_theta_deg(goal.yaw_rad);
@@ -268,7 +268,7 @@ impl PlannerCore {
             s = self.prepare_goal_with_progress(goal, None, cancel, on_chunk)?;
             r = self.rollout(start);
         }
-        let enters_no_entry = self.has_no_entry() && {
+        let enters_no_entry = (self.has_no_entry() || self.has_map_extension) && {
             let start = PathPose { x: start.x, y: start.y, yaw: start.yaw_rad };
             std::iter::once(start).chain(r.poses.iter().copied())
                 .zip(r.poses.iter().copied())

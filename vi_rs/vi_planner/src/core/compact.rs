@@ -464,6 +464,7 @@ pub(super) fn hydrate_states(
                     iy: 0,
                     it: 0,
                     free: false,
+                    extended: false,
                     final_state: false,
                     optimal_action: None,
                 }
@@ -489,6 +490,7 @@ pub(super) fn hydrate_states(
                 s.iy = py;
                 s.it = it;
                 s.free = free;
+                s.extended = proto.extended;
                 s.penalty = static_penalty;
                 s.local_penalty = pen;
                 s.total_cost = v;

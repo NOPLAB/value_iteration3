@@ -54,6 +54,7 @@ pub(crate) trait StateSource {
     fn for_each_seed(&self, f: &mut dyn FnMut(i32, i32, i32));
     /// free な (ix,iy) を列挙する（2D、n_eval 算出用）。
     fn for_each_free(&self, f: &mut dyn FnMut(i32, i32));
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32));
     /// 源自身の常駐ヒープバイト数（O(nx·ny) 床の計測用）。states 借用の SliceSource は
     /// 自前確保がないので 0。
     fn floor_bytes(&self) -> u64 {
@@ -126,6 +127,14 @@ impl StateSource for SliceSource<'_> {
             }
         }
     }
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32)) {
+        for column in self.states.chunks_exact(self.nt as usize) {
+            let s = &column[0];
+            if s.free && s.extended {
+                f(s.ix, s.iy);
+            }
+        }
+    }
 }
 
 /// マップから 2D の free/penalty とゴール近傍の final 集合だけを構築する源（O(nx·ny) メモリ）。
@@ -140,6 +149,7 @@ pub(crate) struct MapSource<'a> {
     nt: i32,
     /// (ix,iy) の free（`map.data==0`）。線形 xy 順で 64 セル/語のビットセット。
     free_bits: Vec<u64>,
+    map: &'a OccupancyGrid,
     /// (ix,iy) の `penalty`（local_penalty=0）のコードブック索引。値本体は `pen_table`。
     pen_code: Vec<u8>,
     /// penalty の distinct 値表（`pen_code` が索引）。
@@ -154,7 +164,7 @@ impl<'a> MapSource<'a> {
     /// マップ + 設定済み `vi`（geometry/goal、states は不要）から構築する。`safety_radius` /
     /// `safety_radius_penalty` は本家 penalty 式の引数（vi には保持されないので明示的に受ける）。
     pub(crate) fn build(
-        map: &OccupancyGrid,
+        map: &'a OccupancyGrid,
         vi: &ValueIterator,
         safety_radius: f64,
         safety_radius_penalty: f64,
@@ -195,9 +205,9 @@ impl<'a> MapSource<'a> {
         }
         let finals = compute_finals(vi, |ix, iy| {
             let i = (iy * nx + ix) as usize;
-            (free_bits[i >> 6] >> (i & 63)) & 1 == 1
+            map.data[i] == 0 && (free_bits[i >> 6] >> (i & 63)) & 1 == 1
         });
-        Self { nx, ny, nt, free_bits, pen_code, pen_table, costs, max_pen, finals }
+        Self { nx, ny, nt, free_bits, map, pen_code, pen_table, costs, max_pen, finals }
     }
     #[inline]
     fn xy(&self, ix: i32, iy: i32) -> usize {
@@ -246,6 +256,16 @@ impl StateSource for MapSource<'_> {
             for ix in 0..self.nx {
                 if self.free(ix, iy) {
                     f(ix, iy);
+                }
+            }
+        }
+    }
+    fn for_each_extension(&self, f: &mut dyn FnMut(i32, i32)) {
+        for (i, &cell) in self.map.data.iter().enumerate() {
+            if cell == crate::state::MAP_EXTENSION {
+                let i = i as i32;
+                if self.free(i % self.nx, i / self.nx) {
+                    f(i % self.nx, i / self.nx);
                 }
             }
         }
@@ -329,6 +349,7 @@ struct Block {
 /// 残すため並列 Vec で保持する。gather は flat 索引を `(block, offset)` に分解して読む。
 pub(crate) struct BlockStore {
     blocks: Vec<Option<Block>>,
+    extended_columns: Vec<u64>,
     /// ブロックごとの eval_ok セル数（構築前に states スキャンで確定）。
     n_eval: Vec<usize>,
     /// ブロックごとの final 化済み eval_ok セル数。`n_final == n_eval` で全 final。
@@ -355,6 +376,14 @@ impl CpCells for BlockStore {
         debug_assert!(!self.evicted[b], "read from evicted block {b}");
         self.blocks[b].as_ref().expect("block not allocated").cp[i - b * self.chunk]
     }
+    #[inline]
+    fn extended(&self, i: usize) -> bool {
+        extension_bit(&self.extended_columns, i / self.nt as usize)
+    }
+}
+
+fn extension_bit(columns: &[u64], index: usize) -> bool {
+    columns.get(index / 64).is_some_and(|bits| bits & (1 << (index % 64)) != 0)
 }
 
 impl BlockStore {
@@ -377,8 +406,17 @@ impl BlockStore {
         });
         let n_eval: Vec<usize> = acc.into_iter().map(|v| v as usize).collect();
         let max_pen = src.max_pen();
+        let mut extended_columns = Vec::new();
+        src.for_each_extension(&mut |ix, iy| {
+            if extended_columns.is_empty() {
+                extended_columns.resize((n_pad / g.nt as usize).div_ceil(64), 0);
+            }
+            let index = (g.pad_col(ix, iy) / nt) as usize;
+            extended_columns[index / 64] |= 1 << (index % 64);
+        });
         Self {
             blocks: (0..nblk).map(|_| None).collect(),
+            extended_columns,
             n_final: vec![0; nblk],
             evicted: vec![false; nblk],
             n_eval,
@@ -535,6 +573,8 @@ impl BlockStore {
             cp,
             pen,
             eval,
+            extended_columns: &self.extended_columns,
+            nt: self.nt as usize,
             row_bits,
             col_mask: (1 << row_bits) - 1,
             cols_per_row: self.row_stride / self.nt as usize,
@@ -588,6 +628,8 @@ struct AtomicCpView<'a> {
     pen: Vec<&'a [u64]>,
     /// 列単位の eval_ok θ ビットマスク配列。
     eval: Vec<&'a [u64]>,
+    extended_columns: &'a [u64],
+    nt: usize,
     row_bits: u32,
     col_mask: usize,
     cols_per_row: usize,
@@ -606,6 +648,15 @@ impl CpCells for AtomicCpView<'_> {
     #[inline(always)]
     fn get(&self, i: usize) -> u64 {
         self.cp[i >> self.row_bits][i & self.col_mask].load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn extended(&self, i: usize) -> bool {
+        if self.extended_columns.is_empty() {
+            return false;
+        }
+        let col = (i & self.col_mask) / self.nt;
+        let row = i >> self.row_bits;
+        extension_bit(self.extended_columns, row * self.cols_per_row + col)
     }
 }
 

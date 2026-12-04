@@ -1,6 +1,7 @@
 //! Continuous footprint checks for administrative no-entry cells.
 
 use vi_lib::ctrl::unicycle_step;
+use vi_lib::state::MAP_EXTENSION;
 
 use super::*;
 
@@ -13,6 +14,9 @@ impl PlannerCore {
     }
 
     pub fn permits_motion(&self, pose: PoseView, fw: f64, rot_deg: f64) -> bool {
+        if fw < 0.0 && self.in_map_extension(pose) {
+            return false;
+        }
         self.permits_sweep(fw.abs(), |t| {
             let (x, y, _) =
                 unicycle_step(pose.x, pose.y, pose.yaw_rad, fw, rot_deg.to_radians(), t);
@@ -25,15 +29,37 @@ impl PlannerCore {
         self.permits_sweep(dx.hypot(dy), |t| (start.x + dx * t, start.y + dy * t))
     }
 
+    pub fn in_map_extension(&self, pose: PoseView) -> bool {
+        self.has_map_extension && self.map_cell(pose.x, pose.y) == Some(MAP_EXTENSION)
+    }
+
+    fn map_cell(&self, x: f64, y: f64) -> Option<i8> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let g = &self.build.grid;
+        let ix = ((x - g.origin_x) / g.resolution).floor() as i32;
+        let iy = ((y - g.origin_y) / g.resolution).floor() as i32;
+        if (0..g.width).contains(&ix) && (0..g.height).contains(&iy) {
+            return g.data.get(iy as usize * g.width as usize + ix as usize).copied();
+        }
+        None
+    }
+
     fn permits_sweep(&self, length: f64, center: impl Fn(f64) -> (f64, f64)) -> bool {
-        let Some(layer) = self
+        let layer = self
             .build
             .static_costmap
             .as_ref()
-            .filter(|m| m.has_no_entry())
-        else {
+            .filter(|m| m.has_no_entry());
+        if layer.is_none() && !self.has_map_extension {
             return true;
-        };
+        }
+        let mut can_use_extension =
+            self.has_map_extension && {
+                let (x, y) = center(0.0);
+                self.map_cell(x, y) == Some(MAP_EXTENSION)
+            };
         let g = &self.build.grid;
         if !length.is_finite() || length > g.resolution * f64::from(g.width.max(g.height)) * 2.0 {
             return false;
@@ -47,6 +73,14 @@ impl PlannerCore {
             if !x.is_finite() || !y.is_finite() {
                 return false;
             }
+            if self.has_map_extension {
+                match self.map_cell(x, y) {
+                    Some(0) => can_use_extension = false,
+                    Some(MAP_EXTENSION) if can_use_extension => {}
+                    _ => return false,
+                }
+            }
+            let Some(layer) = layer else { return true };
             let x = (x - g.origin_x) / g.resolution;
             let y = (y - g.origin_y) / g.resolution;
             let r = radius / g.resolution;

@@ -39,7 +39,6 @@
 //! vi_lib のみに依存し、ホストで `cargo test --lib` できる (分離クレート
 //! 方式; リポジトリ CLAUDE.md 参照)。
 
-mod boundary_recovery;
 mod compact;
 mod config;
 mod goal;
@@ -56,7 +55,6 @@ mod value_grid;
 #[cfg(test)]
 mod tests;
 
-pub use boundary_recovery::{RecoveryDrive, RecoveryScan};
 pub use config::{BuildParams, Decision, PlanConfig, PlanError, PlanStats, SinkDir, SinkGen, SolveStats};
 pub use follow::{DwaController, FollowController, FollowKind, GreedyController, MppiController};
 pub use global::{GlobalJob, LocalJob};
@@ -314,7 +312,7 @@ pub struct PlannerCore {
     /// solve・ロールアウトには関与しない — `decide` だけがこれを通る。
     follow: Box<dyn FollowController>,
     scan_collision: ScanCollision,
-    boundary_recovery: Option<boundary_recovery::BoundaryRecovery>,
+    has_map_extension: bool,
     /// greedy が実行中の行動 id と、続けた tick 数 ([`Self::decide`])。
     running_action: Mutex<Option<(usize, u32)>>,
 }
@@ -435,12 +433,13 @@ impl PlannerCore {
         // (`prepare_goal_with_progress`)。掃きスレッドの中で作ると、数秒かかる
         // 再計算をロックの中でやることになる。
         let follow = follow::make_controller(&cfg, &build.actions);
+        let has_map_extension = build.grid.data.contains(&vi_lib::state::MAP_EXTENSION);
         Self {
             build,
             cfg,
             follow,
             scan_collision: ScanCollision::default(),
-            boundary_recovery: None,
+            has_map_extension,
             running_action: Mutex::new(None),
             cached: None,
             patch: None,
