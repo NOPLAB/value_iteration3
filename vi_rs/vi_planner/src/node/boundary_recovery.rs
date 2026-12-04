@@ -49,7 +49,7 @@ impl TimedScan {
     }
 }
 
-fn fresh(stamp: i64, clock: &Clock) -> bool {
+pub(super) fn fresh(stamp: i64, clock: &Clock) -> bool {
     let Ok((sec, nanos)) = clock.now().to_sec_nanosec() else {
         return false;
     };

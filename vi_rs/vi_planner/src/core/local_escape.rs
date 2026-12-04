@@ -1,5 +1,6 @@
 //! Bounded motion lookahead for greedy turns that can safely advance.
 use vi_lib::ctrl::unicycle_step;
+use vi_lib::params::MAX_COST;
 
 use super::{pose_to_cell, Action, Decision, PlannerCore, PolicyView, PoseView, ValueIterator};
 
@@ -11,7 +12,12 @@ struct Step<'a> {
 }
 
 impl PlannerCore {
-    pub(super) fn forward_escape(&self, vi: &ValueIterator, start: PoseView) -> Option<Decision> {
+    pub(super) fn forward_escape(
+        &self,
+        vi: &ValueIterator,
+        start: PoseView,
+        stalled_turn: bool,
+    ) -> Option<Decision> {
         const STEPS: usize = 4;
         const BEAM: usize = 12;
         let cell = |p: PoseView| pose_to_cell(vi, p.x, p.y, p.yaw_rad);
@@ -19,7 +25,9 @@ impl PlannerCore {
         let goal_distance = vi.goal_cell_distance();
         let start_value = vi.value_at(sx, sy, st);
         let mut best = None;
-        let mut best_rank = start_value;
+        // After repeated turning without translation, the return to forward
+        // motion can require a temporary increase in the discrete value.
+        let mut best_rank = if stalled_turn { MAX_COST } else { start_value };
         let mut frontier = vec![Step {
             pose: start,
             first: None,

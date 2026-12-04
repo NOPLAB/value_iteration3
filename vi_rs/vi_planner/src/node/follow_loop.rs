@@ -20,7 +20,7 @@ use vi_planner::core::{
     weighted_modes, Decision, PathGuide, PlanError,
 };
 
-use super::boundary_recovery::Attempt;
+use super::boundary_recovery::{fresh as scan_stamp_is_fresh, Attempt};
 use super::handles::FollowCtx;
 use super::msg::{poses_to_path, ros_grid_from, stop_cmd};
 
@@ -56,6 +56,9 @@ const QMDP_TOP_K: usize = 64;
 /// 同一ゴールのロールアウト (BT の 1Hz リプラン) や掃きスレッドとの競合なので
 /// 止めない。10 Hz なら 3 tick = 300 ms。
 const BUSY_TICKS_BEFORE_STOP: u32 = 3;
+
+const STALLED_TURN_TIME: Duration = Duration::from_secs(2);
+const TURN_TRANSLATION_M: f64 = 0.10;
 
 /// 能動的再定位中の近接停止 [m]。姿勢が無く local_penalty を置けないので、
 /// 生の最近接レンジで守る。
@@ -222,6 +225,8 @@ pub fn run_follow(
     // creep の回頭コミット (前 tick の回頭成分 — lost_creep の doc 参照)。
     let mut creep_rot = 0.0f64;
     let mut recovery = Attempt::default();
+    let mut turning: Option<(Instant, Instant, PoseView)> = None;
+    let mut collision_scan_stamp = 0;
     loop {
         let tick_start = Instant::now();
         // cancel では止めない。BT は経路が更新されるたびに follow_path を送り直す
@@ -459,6 +464,9 @@ pub fn run_follow(
             core.set_window(pose);
             for observation in &scans {
                 core.observe_scan_gated_from(&observation.scan, pose, observation.pose, scan_shift);
+                if observation.pose.is_some() {
+                    collision_scan_stamp = observation.stamp;
+                }
             }
             // 自己位置が曖昧なほど壁際のマージンを広げる (文献 4·2·2)。注入の後に
             // 置く — 帯は地図の壁から起こすので、スキャンの塗り直しと打ち消し合わない。
@@ -489,10 +497,17 @@ pub fn run_follow(
                 // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
                 (core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES)), None)
             } else {
+                let stalled_turn = path_guide.is_some()
+                    && turning.is_some_and(|(since, previous, anchor)| {
+                        tick_start.duration_since(previous) <= 2 * period
+                            && tick_start.duration_since(since) >= STALLED_TURN_TIME
+                            && (pose.x - anchor.x).hypot(pose.y - anchor.y) < TURN_TRANSLATION_M
+                    })
+                    && scan_stamp_is_fresh(collision_scan_stamp, clock);
                 let decision = path_guide
                     .as_mut()
                     .and_then(|guide| guide.decide(&core, pose))
-                    .unwrap_or_else(|| core.decide_tick(pose));
+                    .unwrap_or_else(|| core.decide_tick_with_turn_recovery(pose, stalled_turn));
                 (decision, None)
             };
             let decision = match decision {
@@ -524,6 +539,7 @@ pub fn run_follow(
         }
 
         let mut speed = 0.0f32;
+        let previous_turn = turning.take();
         match (escape, decision) {
             (Some(drive), _) => {
                 let latest = lock(recovery_scan);
@@ -561,6 +577,15 @@ pub fn run_follow(
                 tw.linear.x = fw;
                 tw.angular.z = rot_deg.to_radians();
                 let _ = cmd_pub.publish(tw);
+                if fw == 0.0 && rot_deg != 0.0 {
+                    let (since, _, anchor) = previous_turn
+                        .filter(|(_, previous, anchor)| {
+                            tick_start.duration_since(*previous) <= 2 * period
+                                && (pose.x - anchor.x).hypot(pose.y - anchor.y) < TURN_TRANSLATION_M
+                        })
+                        .unwrap_or((tick_start, tick_start, pose));
+                    turning = Some((since, tick_start, anchor));
+                }
                 // 自分が出した指令がそのまま推定器の動作モデル (external では
                 // no-op)。dt は制御周期 — 実際の適用時間との差は motion ノイズが
                 // 吸収する。停止指令は動きゼロなので predict しない。代入は

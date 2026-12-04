@@ -275,7 +275,9 @@ fn main() -> Result<()> {
                     h.latest_pose.set(p);
                     p
                 };
-                lock(&h.scan_queue).push(ScanObservation { scan, pose: est });
+                let stamp = i64::from(msg.header.stamp.sec) * 1_000_000_000
+                    + i64::from(msg.header.stamp.nanosec);
+                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, stamp });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }

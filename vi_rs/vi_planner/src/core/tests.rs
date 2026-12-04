@@ -336,6 +336,24 @@ fn split_goal_greedy_turns_toward_a_reachable_forward_exit() {
 }
 
 #[test]
+fn stalled_turn_recovery_can_take_a_checked_uphill_exit() {
+    let (mut core, start, _) = grazing_rollout(false);
+    let Some(CachedGoal { field: Field::Dense(field), .. }) = core.cached.as_mut() else {
+        panic!("the fixture supplies a dense policy");
+    };
+    let start_cell = field.base.to_index(4, 6, 0) as usize;
+    field.base.states[start_cell].total_cost = 1;
+    core.set_window(start);
+
+    let vi = &core.local().expect("local policy is present").base;
+    assert_eq!(core.forward_escape(vi, start, false), None);
+    assert!(matches!(
+        core.forward_escape(vi, start, true),
+        Some(Decision::Action { fw: 0.0, rot_deg: 90.0, .. })
+    ));
+}
+
+#[test]
 fn split_goal_greedy_uses_a_clear_forward_exit_instead_of_turning_in_place() {
     let (mut core, start, _) = grazing_rollout(false);
     core.build.grid.data[5 * 12 + 6] = 0;

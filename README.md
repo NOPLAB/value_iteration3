@@ -128,7 +128,9 @@ With `goal_plan_radius` set, standalone greedy following can use its checked
 plan to choose among the configured actions at sharp reversals. It checks each
 candidate against the map and current scan. Other parts of the route, the
 approach to the goal, and cases without a safe guided action use the usual
-policy. Nav2 `FollowPath` is unchanged.
+policy. With a fresh scan, the standalone follower can also recover from
+repeated turns in place by taking a checked sequence that temporarily
+increases the value cost. Nav2 `FollowPath` is unchanged.
 
 ### Static costmap instead of an occupancy grid
 

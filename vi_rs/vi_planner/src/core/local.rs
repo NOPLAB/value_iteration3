@@ -222,6 +222,10 @@ impl PlannerCore {
     /// `posToAction` 相当 (方策が無ければ近傍借用)、dwa は連続行動。
     /// compact 経路では `set_window` でパッチを起こしてから呼ぶこと。
     pub fn decide(&self, pose: PoseView) -> Decision {
+        self.decide_with_turn_recovery(pose, false)
+    }
+
+    fn decide_with_turn_recovery(&self, pose: PoseView, stalled_turn: bool) -> Decision {
         if self.at_safe_arrival_pose(pose) {
             return Decision::Goal;
         }
@@ -272,7 +276,7 @@ impl PlannerCore {
             && self.build.goal_plan_radius.is_some()
             && matches!(decision, Decision::Action { fw: 0.0, .. })
         {
-            if let Some(escape) = self.forward_escape(vi, pose) {
+            if let Some(escape) = self.forward_escape(vi, pose, stalled_turn) {
                 return escape;
             }
         }
@@ -282,7 +286,11 @@ impl PlannerCore {
     /// 制御ループの 1 tick 分の判断。[`Self::decide`] に加え、greedy の行動を
     /// モデルどおり 1 秒 (`1 / dwa_tick_s` tick) 続ける。1 tick に 1 回だけ呼ぶこと。
     pub fn decide_tick(&self, pose: PoseView) -> Decision {
-        let decision = self.decide(pose);
+        self.decide_tick_with_turn_recovery(pose, false)
+    }
+
+    pub fn decide_tick_with_turn_recovery(&self, pose: PoseView, stalled_turn: bool) -> Decision {
+        let decision = self.decide_with_turn_recovery(pose, stalled_turn);
         if self.cfg.follow_controller != FollowKind::Greedy {
             return decision;
         }
