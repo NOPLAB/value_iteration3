@@ -115,17 +115,8 @@ fn main() -> Result<()> {
 
     // 5. PlannerCore (広域・狭域が共有する唯一の価値関数) + 自己位置推定 +
     //    先読みワーカー。メモリ見積もりと「起動を止める」判断は build_core の中。
-    let mask = if params.boundary_recovery_enabled()
-        && !params.boundary_recovery_mask_topic.is_empty()
-    {
-        Some(node::boot::wait_for_grid(
-            &node, &mut executor, &params.boundary_recovery_mask_topic, params.map_wait_sec,
-        )?)
-    } else {
-        None
-    };
     let (core, localizer, prefetch) =
-        node::boot::build_core(&params, solver, &map_msg, costs, mask.as_ref())?;
+        node::boot::build_core(&params, solver, &map_msg, costs)?;
     drop(map_msg);
 
     // 6. 共有ハンドル束 (核・姿勢・スキャン・cmd_vel・可視化・表示用経路)。
@@ -141,7 +132,6 @@ fn main() -> Result<()> {
         ),
         localizer: Mutex::new(localizer),
         scan_queue: Mutex::default(),
-        recovery_scan: Mutex::new(None),
         cmd_pub: node.create_publisher::<geometry_msgs::msg::Twist>("cmd_vel".keep_last(1))?,
         est_pub: node
             .create_publisher::<geometry_msgs::msg::PoseStamped>("viola_pose".keep_last(1))?,
@@ -250,18 +240,9 @@ fn main() -> Result<()> {
     let _scan_sub = {
         let h = Arc::clone(&handles);
         let map_clear = params.map_clear_from_scan;
-        let recovery = params.boundary_recovery_enabled();
-        let recovery_frame = params.boundary_recovery_scan_frame.clone();
-        let rear_blind_rad = params.boundary_recovery_blind_rear_deg.to_radians();
         node.create_subscription::<sensor_msgs::msg::LaserScan, _>(
             params.scan_topic.as_str().best_effort().keep_last(5),
             move |msg: sensor_msgs::msg::LaserScan| {
-                if recovery {
-                    let scan = (msg.header.frame_id == recovery_frame.as_str())
-                        .then(|| node::boundary_recovery::TimedScan::from_msg(&msg, &h.est_clock, rear_blind_rad))
-                        .flatten().map(Arc::new);
-                    *lock(&h.recovery_scan) = scan;
-                }
                 let scan = vi_scan_from(&msg);
                 let est = if h.latest_pose.requires_fresh_stamp() {
                     h.latest_pose.get()
@@ -275,7 +256,13 @@ fn main() -> Result<()> {
                     h.latest_pose.set(p);
                     p
                 };
-                lock(&h.scan_queue).push(ScanObservation { scan, pose: est });
+                let stamp = (msg.header.frame_id == "base_footprint"
+                    && msg.angle_increment.is_finite() && msg.angle_increment != 0.0
+                    && msg.angle_min.is_finite()
+                    && msg.ranges.iter().any(|r| *r >= msg.range_min && *r <= msg.range_max))
+                    .then(|| i64::from(msg.header.stamp.sec) * 1_000_000_000
+                        + i64::from(msg.header.stamp.nanosec));
+                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, stamp });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }

@@ -47,6 +47,9 @@ const _: () = assert!(
 /// `cp` 配列の読み出し抽象 (`HotCells` の cp 版)。
 pub(crate) trait CpCells {
     fn get(&self, i: usize) -> u64;
+    fn extended(&self, _i: usize) -> bool {
+        false
+    }
 }
 impl CpCells for [u64] {
     #[inline(always)]
@@ -69,9 +72,11 @@ pub(crate) fn action_cost_fused<C: CpCells + ?Sized>(
     col_base: i64,
 ) -> u64 {
     let mut cost: u64 = 0;
+    let from_extension = cp.extended(col_base as usize);
     for &(off, prob) in &transitions.buckets {
-        let v = cp.get((col_base + off) as usize); // パディングにより常に有効域
-        if v == UNREACHED {
+        let target = (col_base + off) as usize; // パディングにより常に有効域
+        let v = cp.get(target);
+        if v == UNREACHED || (!from_extension && cp.extended(target)) {
             return MAX_COST; // !free / 未確定の統合クランプ
         }
         cost = cost.wrapping_add(v.wrapping_mul(prob));

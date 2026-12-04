@@ -3,7 +3,7 @@
 //! ここにあるものは**ゴールが変わっても作り直さない**。ゴールごとに変わるもの
 //! (cancel フラグ・進捗の宛先) はアクションサーバ側 ([`super::servers`]) が持つ。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use vi_lib::bridge::PoseView;
@@ -14,7 +14,6 @@ use vi_planner::core::PlannerCore;
 use rclrs::*;
 
 use super::follow_loop::FollowTuning;
-use super::boundary_recovery::TimedScan;
 use super::msg::ros_grid_from;
 use super::pose::PoseSlot;
 
@@ -87,16 +86,19 @@ pub use vi_lib::localize::Estimator as Loc;
 pub struct ScanObservation {
     pub scan: ViLaserScan,
     pub pose: Option<PoseView>,
+    pub stamp: Option<i64>,
 }
 
 #[derive(Default)]
 pub struct ScanQueue {
     pending: Vec<ScanObservation>,
     latest_posed: Option<(ViLaserScan, PoseView)>,
+    latest_stamp: Option<i64>,
 }
 
 impl ScanQueue {
     pub fn push(&mut self, observation: ScanObservation) {
+        self.latest_stamp = observation.pose.and(observation.stamp);
         if let Some(pose) = observation.pose {
             self.latest_posed = Some((observation.scan.clone(), pose));
         }
@@ -112,6 +114,17 @@ impl ScanQueue {
 
     pub fn latest_posed(&self) -> Option<(ViLaserScan, PoseView)> {
         self.latest_posed.clone()
+    }
+
+    pub fn latest_stamp(&self) -> Option<i64> {
+        self.latest_stamp
+    }
+
+    pub fn latest_is_fresh(&self, clock: &Clock, observed: Option<i64>) -> bool {
+        let Ok((sec, nsec)) = clock.now().to_sec_nanosec() else { return false };
+        let now = i64::from(sec) * 1_000_000_000 + i64::from(nsec);
+        self.latest_stamp == observed && observed
+            .is_some_and(|stamp| stamp != 0 && (0..=250_000_000).contains(&(now - stamp)))
     }
 }
 
@@ -130,7 +143,6 @@ pub struct Handles {
     /// **核の Mutex とは別**: solve 中も scan から更新され続ける必要がある。
     pub localizer: Mutex<Loc>,
     pub scan_queue: Mutex<ScanQueue>,
-    pub recovery_scan: Mutex<Option<Arc<TimedScan>>>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
     /// 直接ゴールやスタンドアロンアクションの表示専用経路 (`plan`)。
@@ -204,7 +216,6 @@ impl Handles {
             latest_pose: &self.latest_pose,
             localizer: &self.localizer,
             scan_queue: &self.scan_queue,
-            recovery_scan: &self.recovery_scan,
             clock: &self.est_clock,
             cmd_pub: &self.cmd_pub,
             plan_pub: if with_plan { self.plan_pub.as_ref() } else { None },
@@ -222,7 +233,6 @@ pub struct FollowCtx<'a> {
     pub latest_pose: &'a PoseSlot,
     pub localizer: &'a Mutex<Loc>,
     pub scan_queue: &'a Mutex<ScanQueue>,
-    pub recovery_scan: &'a Mutex<Option<Arc<TimedScan>>>,
     pub clock: &'a Clock,
     pub cmd_pub: &'a Publisher<geometry_msgs::msg::Twist>,
     /// 表示専用の経路。None なら出さない (`follow_path` 構成では BT 側の

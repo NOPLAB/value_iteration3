@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 
 use vi_lib::bridge::{
-    downsample_occupancy, downsample_occupancy_optimistic, occupancy_view_to_vi_grid,
+    downsample_occupancy, downsample_occupancy_optimistic, extend_planning_grid, occupancy_view_to_vi_grid,
     OccupancyGridView,
 };
 use vi_lib::solvers::{frontier2d_sparse_compact::CompactOutputLayout, U64Solver};
@@ -126,7 +126,6 @@ pub fn build_core(
     solver: U64Solver,
     map_msg: &nav_msgs::msg::OccupancyGrid,
     costs: Option<Vec<u8>>,
-    recovery_mask: Option<&nav_msgs::msg::OccupancyGrid>,
 ) -> Result<(PlannerCore, Loc, Option<Prefetcher>)> {
     let grid_view = OccupancyGridView {
         width: map_msg.info.width,
@@ -140,7 +139,7 @@ pub fn build_core(
     // 広域地図では map_scale がそのままメモリを決める。compact ソルバなら確定出力
     // 12 B/state を sink (mmap) に逃がし、追従はロボット近傍のパッチだけを密に起こす。
     let binary_grid = occupancy_view_to_vi_grid(&grid_view, params.unknown_as_obstacle);
-    let vi_grid = match params.downsample_policy.as_str() {
+    let mut vi_grid = match params.downsample_policy.as_str() {
         "optimistic" => downsample_occupancy_optimistic(&binary_grid, params.map_scale as i32),
         "conservative" => downsample_occupancy(&binary_grid, params.map_scale as i32),
         other => {
@@ -153,6 +152,28 @@ pub fn build_core(
         StaticCostmap::new(&binary_grid, pixels, params.map_scale as usize, params.costmap_multiplier)
             .map(Arc::new)
     }).transpose()?;
+    if params.map_extension_radius > 0.0 {
+        let q = &map_msg.info.origin.orientation;
+        if q.x != 0.0 || q.y != 0.0 || q.z != 0.0 || q.w.abs() != 1.0 {
+            return Err(anyhow!("map_extension_radius requires an axis-aligned map"));
+        }
+        if grid_view.data.len() != grid_view.width as usize * grid_view.height as usize {
+            return Err(anyhow!("map_extension_radius requires a complete occupancy grid"));
+        }
+        let scale = params.map_scale as usize;
+        let width = vi_grid.width as usize;
+        let (raw_w, raw_h) = (grid_view.width as usize, grid_view.height as usize);
+        extend_planning_grid(&mut vi_grid, params.map_extension_radius, |i| {
+            if static_costmap.as_ref().is_some_and(|map| map.no_entry(i)) {
+                return false;
+            }
+            let (x, y) = ((i % width) * scale, (i / width) * scale);
+            (y..(y + scale).min(raw_h)).all(|row| {
+                grid_view.data[row * raw_w + x..row * raw_w + (x + scale).min(raw_w)]
+                    .iter().all(|&cell| cell >= 0)
+            })
+        });
+    }
     // ゴール圏が 1 手の行き先の散らばりより小さいと、値がゴールから広がらず、solve は
     // 空の場で「収束」して機体はどこからも動けない。作業解像度と行動が決まったここで
     // 確かめ、黙って止まる代わりに理由と必要な半径を出して起動を止める。
@@ -435,6 +456,7 @@ pub fn build_core(
         scan_penalty_radius: params.scan_penalty_radius,
         scan_penalty: params.scan_penalty as u64,
         scan_collision_radius: params.scan_collision_radius,
+        map_extension: params.map_extension_radius > 0.0,
         solver,
         max_solve_iter: MAX_SOLVE_ITER,
         solve_chunk: SOLVE_CHUNK,
@@ -500,29 +522,6 @@ pub fn build_core(
         Prefetcher::spawn(build.clone(), cfg)
     });
     let mut core = PlannerCore::new(build, cfg);
-    if params.boundary_recovery_enabled() {
-        let origin = &map_msg.info.origin.orientation;
-        if origin.x != 0.0 || origin.y != 0.0 || origin.z != 0.0 || origin.w.abs() != 1.0 {
-            return Err(anyhow!("boundary recovery requires an axis-aligned map"));
-        }
-        if let Some(mask) = recovery_mask {
-            if mask.header.frame_id != map_msg.header.frame_id
-                || mask.info.width != map_msg.info.width
-                || mask.info.height != map_msg.info.height
-                || mask.info.resolution != map_msg.info.resolution
-                || mask.info.origin != map_msg.info.origin
-            {
-                return Err(anyhow!("boundary recovery mask geometry must match the selected map"));
-            }
-        }
-        let mut physical = occupancy_view_to_vi_grid(&grid_view, true);
-        physical.data.clone_from(&map_msg.data);
-        core = core.with_boundary_recovery(
-            physical, recovery_mask.map(|mask| mask.data.as_slice()), params.boundary_recovery_radius_m,
-        ).ok_or_else(|| anyhow!(
-            "invalid boundary recovery mask, or band exceeds 128 cells or 8 million states"
-        ))?;
-    }
     if let Some(pf) = prefetch.clone() {
         core = core.with_prefetch(pf);
     }
