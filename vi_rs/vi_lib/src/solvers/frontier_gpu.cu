@@ -1,6 +1,5 @@
 // vi_lib::solvers::frontier_gpu のデバイスカーネル。frontier2d (pad モデル,
-// `action_cost_pad`) の u64 直訳 — 2^18 固定小数点・同じ打ち切り・同じ
-// wrapping。ラウンド内は全候補状態の並列 in-place 更新 (chaotic relaxation) で、
+// `action_cost_pad`) と同じ 2^18 固定小数点の期待コスト。ラウンド内は全候補状態の並列 in-place 更新 (chaotic relaxation) で、
 // MAX_COST 起点の単調降下なので収束先は frontier2d と同じ最大不動点。
 // ラウンドループはホスト側 (1 launch = 1 ラウンド、WDDM TDR 回避)。
 //
@@ -16,6 +15,28 @@ typedef unsigned char u8;
 
 #define MAX_COST 262144000000000ULL /* 1e9 << 18 (params::MAX_COST) */
 #define PROB_BASE_BIT 18
+
+// Split each successor at the fixed-point boundary before multiplying. The
+// normalized weights sum to 2^18, so both partial sums fit in u64 and the
+// low sum carries into the high sum before rounding. MAX_COST is numeric
+// for free successors; the obstacle flag alone blocks a transition.
+static __device__ __forceinline__ u64 action_q(
+    long long col, u32 start, u32 end, const u64* val, const u32* pen,
+    const u8* free_, const long long* offsets, const u32* weights, u64 action_cost) {
+    const u64 base = 1ULL << PROB_BASE_BIT;
+    u64 high = 0, low = 0;
+    for (u32 k = start; k < end; ++k) {
+        long long n = col + offsets[k];
+        if (!free_[n]) return MAX_COST;
+        u64 cp = val[n] + (u64)pen[n];
+        high += (cp >> PROB_BASE_BIT) * weights[k];
+        low += (cp & (base - 1)) * weights[k];
+    }
+    // cp is bounded by MAX_COST + UINT32_MAX, and action_cost is validated.
+    u64 q = high + (low >> PROB_BASE_BIT) + action_cost;
+    q = q >= base ? q - base : 0;
+    return q < MAX_COST ? q : MAX_COST;
+}
 
 /* ゴールごとの値リセット: final = 0、他 = MAX_COST。 */
 extern "C" __global__ void vi_reset(long long n_pad, const u8* __restrict__ fin, u64* val) {
@@ -53,7 +74,7 @@ extern "C" __global__ void vi_dilate(const u32* __restrict__ chg_list, u32 chg_c
 }
 
 /* 候補列 × θ の並列 Bellman 更新。`action_cost_pad` と同じ式:
-   後継が非 free か MAX_COST なら行動無効、cost = Σ (V+pen)·prob >> 18。
+   後継が非 free なら行動無効、cost = Σ (V+pen)·prob >> 18。
    動いた状態は updates を数え、列を chg_list へ (dedupe は chg_flag)。
    θ=0 のスレッドが cand_flag を下ろす (次ラウンドの dilate 用)。 */
 extern "C" __global__ void vi_update(const u32* __restrict__ cand_list, u32 cc, int nt,
@@ -88,20 +109,8 @@ extern "C" __global__ void vi_update(const u32* __restrict__ cand_list, u32 cc, 
             for (int a = 0; a < n_act; ++a) {
                 u32 s = pc_start[a * nt + it];
                 u32 e = pc_start[a * nt + it + 1];
-                u64 cost = 0;
-                bool bad = false;
-                for (u32 k = s; k < e; ++k) {
-                    long long n = (long long)col + pc_off[k];
-                    if (!free_[n]) { bad = true; break; }
-                    u64 v = val[n];
-                    if (v == MAX_COST) { bad = true; break; }
-                    cost += (v + (u64)pen[n]) * (u64)pc_prob[k];
-                }
-                if (!bad) {
-                    cost >>= PROB_BASE_BIT;
-                    cost += action_cost[a] - (1ULL << PROB_BASE_BIT);
-                    if (cost < min_cost) min_cost = cost;
-                }
+                u64 cost = action_q(col, s, e, val, pen, free_, pc_off, pc_prob, action_cost[a]);
+                if (cost < min_cost) min_cost = cost;
             }
             if (min_cost != val[p]) {
                 val[p] = min_cost;
@@ -139,20 +148,8 @@ extern "C" __global__ void vi_policy(long long n_pad, int nt, long long plane,
     for (int a = 0; a < n_act; ++a) {
         u32 s = pc_start[a * nt + it];
         u32 e = pc_start[a * nt + it + 1];
-        u64 cost = 0;
-        bool bad = false;
-        for (u32 k = s; k < e; ++k) {
-            long long n = col + pc_off[k];
-            if (!free_[n]) { bad = true; break; }
-            u64 v = val[n];
-            if (v == MAX_COST) { bad = true; break; }
-            cost += (v + (u64)pen[n]) * (u64)pc_prob[k];
-        }
-        if (!bad) {
-            cost >>= PROB_BASE_BIT;
-            cost += action_cost[a] - (1ULL << PROB_BASE_BIT);
-            if (cost < min_cost) { min_cost = cost; best = a; }
-        }
+        u64 cost = action_q(col, s, e, val, pen, free_, pc_off, pc_prob, action_cost[a]);
+        if (cost < min_cost) { min_cost = cost; best = a; }
     }
     opt[p] = (signed char)best;
 }

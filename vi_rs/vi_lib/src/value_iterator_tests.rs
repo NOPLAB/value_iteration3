@@ -456,10 +456,9 @@ fn a_goal_region_smaller_than_one_step_does_not_spread() {
     assert!(goal_region_spreads(&tsudanuma_actions(), 0.2, 60, 1.0, 20));
 }
 
-/// 判定は本物の solve と同じ答えを出すこと: 小さいゴール圏では値がゴールの近くで止まり、
-/// 大きいゴール圏では遠くまで付く。
+/// 小さいゴール圏は有限手数を保証できないが、確率的 Bellman 解には有限コストが存在する。
 #[test]
-fn the_spread_check_agrees_with_a_solve() {
+fn the_spread_check_is_conservative_about_stochastic_cycles() {
     use crate::solvers::{solve, U64Solver};
     let n = 41;
     let grid = OccupancyGrid {
@@ -471,15 +470,28 @@ fn the_spread_check_agrees_with_a_solve() {
         origin_quat: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         data: vec![0; (n * n) as usize],
     };
-    for radius in [0.25, 1.0] {
-        let mut vi = ValueIterator::new(tsudanuma_actions(), 1);
-        vi.set_map_with_occupancy_grid(&grid, 60, 0.0, 0.0, radius, 20);
-        vi.set_goal(4.15, 4.15, 0); // セル (20, 20) の中
-        solve(&mut vi, U64Solver::Frontier2DSparse, 100_000);
-        let far = vi
-            .states
-            .iter()
-            .any(|s| s.total_cost < MAX_COST && (s.ix - 20).abs().max((s.iy - 20).abs()) >= 12);
-        assert_eq!(far, goal_region_spreads(&tsudanuma_actions(), 0.2, 60, radius, 20), "{radius}");
+    for (radius, certified) in [(0.25, false), (1.0, true)] {
+        let run = |solver| {
+            let mut vi = ValueIterator::new(tsudanuma_actions(), 1);
+            vi.set_map_with_occupancy_grid(&grid, 60, 0.0, 0.0, radius, 20);
+            vi.set_goal(4.15, 4.15, 0); // セル (20, 20) の中
+            assert!(solve(&mut vi, solver, 100_000).converged);
+            vi.states
+                .iter()
+                .filter(|s| (s.ix - 20).abs().max((s.iy - 20).abs()) >= 12)
+                .map(|s| s.total_cost)
+                .min()
+                .unwrap()
+        };
+        assert_eq!(
+            goal_region_spreads(&tsudanuma_actions(), 0.2, 60, radius, 20),
+            certified
+        );
+        let expected = run(U64Solver::Reference);
+        assert!(
+            expected < MAX_COST,
+            "both radii admit stochastic paths to the goal"
+        );
+        assert_eq!(run(U64Solver::Frontier2DSparse), expected, "{radius}");
     }
 }
