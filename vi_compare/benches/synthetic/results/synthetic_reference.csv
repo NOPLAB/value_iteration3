@@ -1,0 +1,7 @@
+host,map,size_m,target_ratio,obstacle_fraction,seed,free_states,total_states,solver,threads,rep,iters,updates,total_ms,converged
+pve2ubuntu,syn_L30_r00_s1,30,0.0,0.0,1,2352240,2400000,reference,1,1,104,0,22620.3,Y
+pve2ubuntu,syn_L30_r10_s1,30,0.1,0.1011,1,2114520,2400000,reference,1,1,196,0,38642.6,Y
+pve2ubuntu,syn_L30_r20_s1,30,0.2,0.2009,1,1879620,2400000,reference,1,1,751,0,130833.4,Y
+pve2ubuntu,syn_L30_r30_s1,30,0.3,0.301,1,1644180,2400000,reference,1,1,5000,0,764322.8,N
+pve2ubuntu,syn_L60_r00_s1,60,0.0,0.0,1,9504240,9600000,reference,1,1,176,0,159090.0,Y
+pve2ubuntu,syn_L60_r10_s1,60,0.1,0.1001,1,8553180,9600000,reference,1,1,228,0,182864.9,Y
