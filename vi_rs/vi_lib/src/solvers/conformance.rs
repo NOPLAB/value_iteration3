@@ -117,6 +117,110 @@ fn conformance_converges_and_matches_caps() {
 }
 
 #[test]
+fn conformance_stochastic_cycle_in_obstacle_margin() {
+    use crate::params::PROB_BASE;
+    use crate::{Action, OccupancyGrid, State, StateTransition};
+
+    let fixture = || {
+        // At x=1 two headings depend on each other, but either can move to the goal
+        // (x=0) with probability 1023/1024. The wall at x=2 penalizes the cycle, not the goal.
+        let mut action = Action::new("escape", 1.0, 0.0, 0);
+        let p = (PROB_BASE / 1024) as i32;
+        action.state_transitions = (0..2)
+            .map(|it| {
+                vec![
+                    StateTransition::new(0, 0, 1 - it, p),
+                    StateTransition::new(-1, 0, 0, 1023 * p),
+                ]
+            })
+            .collect();
+        let map = OccupancyGrid {
+            width: 5,
+            height: 1,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            origin_quat: Default::default(),
+            data: vec![0, 0, 100, 100, 0],
+        };
+        let mut vi = ValueIterator::new(vec![action], 1);
+        vi.cell_num_x = 5;
+        vi.cell_num_y = 1;
+        vi.cell_num_t = 2;
+        vi.xy_resolution = 1.0;
+        vi.t_resolution = 180.0;
+        vi.states = (0..5)
+            .flat_map(|x| (0..2).map(move |it| (x, it)))
+            .map(|(x, it)| State::from_occupancy(x, 0, it, &map, 1, 30.0, 5))
+            .collect();
+        assert!(vi.states[2].penalty > PROB_BASE);
+        for s in &mut vi.states[..2] {
+            s.final_state = true;
+            s.total_cost = 0;
+        }
+        vi.set_sweep_orders();
+        vi
+    };
+    let mut exact = fixture();
+    assert!(solve(&mut exact, U64Solver::Reference, MAX_ITER).converged);
+    assert!(exact.states[2..4].iter().all(|s| s.total_cost < REACH));
+    assert!(exact.states[8..].iter().all(|s| s.total_cost == MAX_COST));
+    let mut mismatches = Vec::new();
+    for (name, solver) in all_solvers() {
+        if !matches!(
+            solver,
+            U64Solver::Frontier2DPar
+                | U64Solver::Frontier2DParUnsafe
+                | U64Solver::Frontier2DFused
+                | U64Solver::Frontier2DSparse
+                | U64Solver::Frontier2DSparseCompact { .. }
+        ) {
+            continue;
+        }
+        let mut vi = fixture();
+        let converged = solve(&mut vi, solver, MAX_ITER).converged;
+        for (i, (want, got)) in exact.states.iter().zip(&vi.states).enumerate() {
+            if want.total_cost != got.total_cost || !converged {
+                mismatches.push((name, i, want.total_cost, got.total_cost, converged));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "(solver, state, expected, actual, converged): {mismatches:?}"
+    );
+}
+
+#[test]
+fn conformance_upper_bound_weighted_sum_does_not_wrap() {
+    use crate::params::PROB_BASE;
+    use crate::solvers::frontier2d_fused::action_cost_fused;
+    use crate::solvers::frontier2d_pad::{action_cost_pad, ActionTransitions};
+
+    let hot = [[MAX_COST, 9], [MAX_COST, 2], [0, PROB_BASE]];
+    let cp = [MAX_COST + 9, MAX_COST + 2, PROB_BASE];
+    let quarter = PROB_BASE / 4;
+    let mixed = ActionTransitions {
+        buckets: vec![(0, quarter), (1, quarter), (2, 2 * quarter)],
+        cost_adjustment: (PROB_BASE / 2).wrapping_sub(PROB_BASE),
+    };
+    // Both quarter-weighted products fit individually; their sum does not.
+    // Fractional penalties must be carried across buckets before rounding.
+    let q = |action: &ActionTransitions| {
+        [
+            action_cost_pad(&hot[..], &[true; 3], action, 0),
+            action_cost_fused(&cp[..], action, 0),
+        ]
+    };
+    assert_eq!(q(&mixed), [MAX_COST / 2 + 2; 2], "pad, fused");
+    let closed = ActionTransitions {
+        buckets: vec![(0, PROB_BASE)],
+        cost_adjustment: 0,
+    };
+    assert_eq!(q(&closed), [MAX_COST; 2], "pad, fused");
+}
+
+#[test]
 fn conformance_action_costs_choose_cheaper_action_and_keep_penalties() {
     use crate::params::PROB_BASE;
     use crate::{Action, OccupancyGrid, StateTransition};

@@ -6,14 +6,10 @@
 //! `cp[i] = total_cost +ʷ pen` を持てば、バケットあたりのロードが
 //! `hot 16B + free 1B = 17B` → **`cp 8B` (53% 減)** になり、加算 1 回と free 分岐も消える。
 //!
-//! - **番兵**: 非 free セルと未確定 (total_cost==MAX_COST) セルは `cp = u64::MAX`。
-//!   実セルの cp は `< MAX_COST + 2.7e10 ≪ u64::MAX` なので衝突しない。
-//!   `action_cost_pad` の「!free → MAX_COST」と「未確定クランプ → MAX_COST」は
-//!   同条件・同位置・同返り値の **1 分岐 `cp == u64::MAX`** に統合される。
-//! - **bit-exact**: Q = Σ (cost +ʷ pen) ·ʷ prob ≫ 18 は加算の結合順まで本家と同一
-//!   (cp は加算を先に固めただけ)。自セルの現在値は `before = cp −ʷ pen` で正確に復元
-//!   (mod 2^64 の加減算は可逆)。よって更新判定・収束値・方策とも
-//!   `frontier2d_par`/`frontier2d_par_unsafe` と bit 単位で一致する。
+//! - **番兵**: 非 free セルだけ `cp = u64::MAX`。自由セルの初期値 `MAX_COST` は
+//!   `MAX_COST + pen` として保持し、期待コストを広い整数で合算する。
+//! - `cp` の格納で penalty を融合しても、`action_cost_pad` と同じ期待値・丸めを使う。
+//!   自セルの現在値は `before = cp −ʷ pen` で復元する。
 //! - **固定費の削減** (フェーズ計測で build/policy/writeback が時間の ~1/3 だった):
 //!   `Padded` の中間 `hot` 配列 (16B×n_pad) を作らず、states から cp/pen/eval_ok を
 //!   **直接・行バンド並列**で構築する (`Fused::build_direct` + 軽量 `Geom`)。
@@ -25,18 +21,18 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::params::{MAX_COST, PROB_BASE_BIT};
+use crate::params::MAX_COST;
 use crate::solvers::observe::{
     MaterializeProbe, SolveFlow, SolveObserver, SolveOutcome,
 };
 use crate::value_iterator::ValueIterator;
 
-use super::frontier2d_pad::{build_precomp, ActionTransitions};
+use super::frontier2d_pad::{build_precomp, finish_action_cost, ActionTransitions};
 use super::frontier2d_par::n_threads;
 use super::{async_gs_engine, dilate_2d_once, displacement, seed_frontier_2d};
 
-/// 未確定/非 free の番兵。実 cp (< MAX_COST + pen 上限) と衝突しない。
-pub(crate) const UNREACHED: u64 = u64::MAX;
+/// 非 free の番兵。自由セルの cp は通常の値域では衝突しない。
+pub(crate) const BLOCKED_CP: u64 = u64::MAX;
 
 // AtomicU64 は u64 と同一のメモリ表現 (frontier2d_par_unsafe と同じ前提)。
 const _: () = assert!(
@@ -71,17 +67,17 @@ pub(crate) fn action_cost_fused<C: CpCells + ?Sized>(
     transitions: &ActionTransitions,
     col_base: i64,
 ) -> u64 {
-    let mut cost: u64 = 0;
+    let mut cost = 0u128;
     let from_extension = cp.extended(col_base as usize);
     for &(off, prob) in &transitions.buckets {
         let target = (col_base + off) as usize; // パディングにより常に有効域
         let v = cp.get(target);
-        if v == UNREACHED || (!from_extension && cp.extended(target)) {
-            return MAX_COST; // !free / 未確定の統合クランプ
+        if v == BLOCKED_CP || (!from_extension && cp.extended(target)) {
+            return MAX_COST; // blocked successor
         }
-        cost = cost.wrapping_add(v.wrapping_mul(prob));
+        cost += u128::from(v) * u128::from(prob);
     }
-    (cost >> PROB_BASE_BIT).wrapping_add(transitions.cost_adjustment)
+    finish_action_cost(cost, transitions.cost_adjustment)
 }
 
 /// パディング座標系の幾何 + 遷移オフセットだけの軽量モデル (`Padded` から hot/free/finals を
@@ -119,7 +115,7 @@ impl Geom {
 
 /// penalty 融合モデル。
 pub(crate) struct Fused {
-    /// `total_cost +ʷ pen`、未確定/非 free は `UNREACHED`。
+    /// `total_cost +ʷ pen`、非 free は `BLOCKED_CP`。
     pub(crate) cp: Vec<u64>,
     /// `penalty +ʷ local_penalty` (自セルの before 復元・書き戻し用、読み取り専用)。
     pub(crate) pen: Vec<u64>,
@@ -133,7 +129,7 @@ impl Fused {
     pub(crate) fn build_direct(vi: &ValueIterator, g: &Geom) -> Self {
         let (nx, ny, nt) = (g.nx, g.ny, g.nt);
         let n_pad = g.n_pad();
-        let mut cp = vec![UNREACHED; n_pad];
+        let mut cp = vec![BLOCKED_CP; n_pad];
         let mut pen = vec![0u64; n_pad];
         let mut eval_ok = vec![false; n_pad];
 
@@ -170,7 +166,7 @@ impl Fused {
                             let i = pad_row + k;
                             let p = s.penalty.wrapping_add(s.local_penalty);
                             pen_b[i] = p;
-                            if s.free && s.total_cost != MAX_COST {
+                            if s.free {
                                 cp_b[i] = s.total_cost.wrapping_add(p);
                             }
                             ev_b[i] = s.free && !s.final_state;
@@ -218,7 +214,7 @@ pub(crate) fn write_back_fused_on<C: CpCells + ?Sized + Sync>(
                     let pad_idx =
                         (s.it as i64 + g.pad_col(s.ix, s.iy)) as usize;
                     let v = cp.get(pad_idx);
-                    s.total_cost = if v == UNREACHED {
+                    s.total_cost = if v == BLOCKED_CP {
                         MAX_COST
                     } else {
                         v.wrapping_sub(pen[pad_idx])
@@ -231,8 +227,7 @@ pub(crate) fn write_back_fused_on<C: CpCells + ?Sized + Sync>(
 }
 
 /// 収束した `cp` から全 free・非 final セルの optimal_action を計算 (並列・読み取り専用)。
-/// `skip_unreached` (収束時のみ true にする): 固定点で `cp==UNREACHED` のセルは全アクション
-/// Q=MAX_COST → argmin=None なので評価を省略できる (非収束時は途中波面で差が出るため不可)。
+/// 非 free セルは評価しない。自由セルの `MAX_COST` は後継の評価には使える。
 pub(crate) fn final_policy_fused(
     g: &Geom,
     f: &Fused,
@@ -259,7 +254,7 @@ pub(crate) fn final_policy_fused_on<C: CpCells + ?Sized + Sync>(
         g.row_stride,
         &g.precomp,
         nthreads,
-        |pad_idx| !eval_ok[pad_idx] || (skip_unreached && cp.get(pad_idx) == UNREACHED),
+        |pad_idx| !eval_ok[pad_idx] || (skip_unreached && cp.get(pad_idx) == BLOCKED_CP),
         |buckets, pad_col| action_cost_fused(cp, buckets, pad_col),
     )
 }
@@ -304,7 +299,7 @@ pub fn frontier2d_fused_solve_observed(
             }
             let cp_self = cp_atomic[pad_idx].load(Ordering::Relaxed);
             let pen_self = pen_ref[pad_idx];
-            let before = if cp_self == UNREACHED {
+            let before = if cp_self == BLOCKED_CP {
                 MAX_COST
             } else {
                 cp_self.wrapping_sub(pen_self)
