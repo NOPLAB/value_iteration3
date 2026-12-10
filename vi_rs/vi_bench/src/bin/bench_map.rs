@@ -314,7 +314,11 @@ fn main() -> ExitCode {
 
     let (obs_f, free_f, unk_f) = occupancy_fractions(&map);
     let full_res = map.meta.resolution;
-    let res = full_res * args.scale as f64;
+    let mut res = full_res * args.scale as f64;
+    if args.ablation.is_some() {
+        // Match the poster controls' ROS1 OccupancyGrid float32 wire resolution.
+        res = res as f32 as f64;
+    }
     let unknown_as_obstacle = args.unknown == UnknownMode::Obstacle;
 
     // --- Downsampled occupancy grid ---
@@ -343,8 +347,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let goal_wx = map.meta.origin_x + (gx as f64 + 0.5) * res;
-    let goal_wy = map.meta.origin_y + (gy as f64 + 0.5) * res;
+    let (goal_wx, goal_wy) = if args.ablation.is_some() {
+        if (gx, gy) != (req_gx, req_gy) {
+            eprintln!("error: the ablation goal must already be on a free cell");
+            return ExitCode::from(2);
+        }
+        // Preserve the original world pose instead of snapping to the cell center.
+        (goal_x, goal_y)
+    } else {
+        (map.meta.origin_x + (gx as f64 + 0.5) * res,
+         map.meta.origin_y + (gy as f64 + 0.5) * res)
+    };
     let goal_t = args.goal_theta_deg as i32;
 
     // --- Occupancy grid message (built once; reused across solver rebuilds) ---
