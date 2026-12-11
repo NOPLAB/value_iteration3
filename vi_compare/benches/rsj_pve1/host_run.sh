@@ -10,12 +10,13 @@ OUT="$B/results-$(date +%Y%m%d-%H%M%S)${MODE/measure/}"
 mkdir -p "$OUT"
 BM="$B/bin/bench_map"; AT="$B/bin/anytime_bench"; M="$B/maps"
 
-# Wait until the host is quiet (VMs idle): 1-min load < 1.0 on 3 consecutive checks 60 s apart.
+# Wait until the host is quiet (no heavy VM job): 1-min load < $QUIET (default 2.5; idle baseline
+# on pve1 is ~1.1-1.6 from ksmd and the k8s VMs) on 3 consecutive checks 60 s apart.
 if [[ $MODE != smoke ]]; then
   ok=0
   while (( ok < 3 )); do
     l=$(cut -d' ' -f1 /proc/loadavg)
-    if awk -v l="$l" 'BEGIN{exit !(l<1.0)}'; then ok=$((ok+1)); else ok=0; fi
+    if awk -v l="$l" -v q="${QUIET:-2.5}" 'BEGIN{exit !(l<q)}'; then ok=$((ok+1)); else ok=0; fi
     echo "$(date -Is) load=$l quiet_checks=$ok" >> "$OUT/wait.log"
     (( ok < 3 )) && sleep 60
   done
