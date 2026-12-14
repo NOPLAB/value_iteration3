@@ -165,6 +165,7 @@ fn mk_state(ix: i32, iy: i32, it: i32, free: bool, total: u64, penalty: u64) -> 
         iy,
         it,
         free,
+        extended: false,
         final_state: false,
         optimal_action: None,
     }
@@ -194,6 +195,21 @@ fn action_cost_deterministic_neighbor() {
     let s = states[0].clone();
     let c = super::action_cost_raw(&states, &a, &s, nx, ny, nt as i32);
     assert_eq!(c, 6 * super::PROB_BASE);
+}
+
+#[test]
+fn action_cost_replaces_base_second_and_preserves_environment_penalties() {
+    let mut states = vec![
+        mk_state(0, 0, 0, true, MAX_COST, PROB_BASE),
+        mk_state(1, 0, 0, true, 5 * PROB_BASE, 4 * PROB_BASE),
+    ];
+    states[1].local_penalty = 2 * PROB_BASE;
+    for (seconds, expected) in [(0.5, 21 * PROB_BASE / 2), (2.0, 12 * PROB_BASE)] {
+        let a = single_action(1, 0, 0, 1)
+            .with_cost_seconds(seconds)
+            .unwrap();
+        assert_eq!(action_cost_raw(&states, &a, &states[0], 2, 1, 1), expected);
+    }
 }
 
 #[test]
@@ -238,6 +254,73 @@ fn action_cost_overflow_wraps() {
     assert_eq!(c, expected);
     // 折り返しにより MAX_COST 未満になることを確認 (固有挙動)。
     assert!(c < super::MAX_COST, "overflow wrap should yield value < MAX_COST, got {c}");
+}
+
+#[test]
+fn bellman_update_rejects_actions_with_unreached_successors() {
+    let mut mixed = single_action(1, 0, 0, 1);
+    let half = i32::try_from(PROB_BASE / 2).unwrap();
+    mixed.state_transitions[0] =
+        vec![StateTransition::new(1, 0, 0, half), StateTransition::new(-1, 0, 0, half)];
+    for (actions, left, expected) in [
+        (vec![single_action(1, 0, 0, 1)], MAX_COST, (MAX_COST, None)),
+        (vec![mixed.clone()], 4 * PROB_BASE, (MAX_COST, None)),
+        (vec![mixed, single_action(-1, 0, 0, 1)], 4 * PROB_BASE, (5 * PROB_BASE, Some(1))),
+    ] {
+        let mut vi = ValueIterator::new(actions, 1);
+        vi.cell_num_x = 3;
+        vi.cell_num_y = 1;
+        vi.cell_num_t = 1;
+        vi.states = vec![
+            mk_state(0, 0, 0, true, left, PROB_BASE),
+            mk_state(1, 0, 0, true, MAX_COST, PROB_BASE),
+            mk_state(2, 0, 0, true, MAX_COST, PROB_BASE),
+        ];
+
+        assert_eq!(vi.bellman_update(1), Some(expected));
+        vi.value_iteration_at(1);
+        assert_eq!((vi.states[1].total_cost, vi.states[1].optimal_action), expected);
+    }
+}
+
+#[test]
+fn bellman_update_solves_self_transitions_only_with_a_reachable_exit() {
+    let half = i32::try_from(PROB_BASE / 2).unwrap();
+    for (transitions, exit, expected) in [
+        (
+            vec![StateTransition::new(0, 0, 0, half), StateTransition::new(1, 0, 0, half)],
+            0,
+            (7 * PROB_BASE, Some(0)),
+        ),
+        (
+            vec![StateTransition::new(0, 0, 0, half), StateTransition::new(1, 0, 0, half)],
+            MAX_COST,
+            (MAX_COST, None),
+        ),
+        (
+            vec![StateTransition::new(0, 0, 0, half * 2)],
+            0,
+            (MAX_COST, None),
+        ),
+    ] {
+        let mut action = single_action(0, 0, 0, 1).with_cost_seconds(0.5).unwrap();
+        action.state_transitions[0] = transitions;
+        let mut vi = ValueIterator::new(vec![action], 1);
+        vi.cell_num_x = 2;
+        vi.cell_num_y = 1;
+        vi.cell_num_t = 1;
+        vi.states = vec![
+            mk_state(0, 0, 0, true, MAX_COST, 3 * PROB_BASE),
+            mk_state(1, 0, 0, true, exit, 4 * PROB_BASE),
+        ];
+        // The extra penalties on staying and exiting are both 3s; add
+        // 0.5s per action and divide by the 1/2 chance of leaving.
+        vi.states[0].local_penalty = PROB_BASE;
+        assert_eq!(vi.bellman_update(0), Some(expected));
+        vi.value_iteration_at(0);
+        assert_eq!((vi.states[0].total_cost, vi.states[0].optimal_action), expected);
+        assert_eq!(vi.value_iteration_at(0), 0);
+    }
 }
 
 #[test]
@@ -356,4 +439,59 @@ fn value_function_writer_truncates_substep() {
     let gl = vi.value_function_writer();
     // layer[theta=0] の (iy=0,ix=0) = floor(1.5) = 1.0 (浮動小数除算なら 1.5 になる)。
     assert_eq!(gl.layers[0][0], 1.0);
+}
+
+/// 津田沼の行動集合 (前進 0.4/0.8 m、据え切り 45°)。0.2 m/セルで 1 手が 2〜4 セル飛ぶ。
+fn tsudanuma_actions() -> Vec<Action> {
+    let fw = [0.8, -0.4, 0.0, 0.4, 0.8, 0.0, 0.4, 0.8];
+    let rot = [0.0, 0.0, -45.0, -45.0, -20.0, 45.0, 45.0, 20.0];
+    (0..8).map(|i| Action::new(&format!("a{i}"), fw[i], rot[i], i as i32)).collect()
+}
+
+/// 半径 0.25 m (≈1 セル) のゴール圏にはどの行動の行き先も収まらず、値が外へ広がらない。
+/// 1.0 m なら広がる。2026-11-25 の津田沼で初回ソルブが空の場のまま止まった設定。
+#[test]
+fn a_goal_region_smaller_than_one_step_does_not_spread() {
+    assert!(!goal_region_spreads(&tsudanuma_actions(), 0.2, 60, 0.25, 20));
+    assert!(goal_region_spreads(&tsudanuma_actions(), 0.2, 60, 1.0, 20));
+}
+
+/// 小さいゴール圏は有限手数を保証できないが、確率的 Bellman 解には有限コストが存在する。
+#[test]
+fn the_spread_check_is_conservative_about_stochastic_cycles() {
+    use crate::solvers::{solve, U64Solver};
+    let n = 41;
+    let grid = OccupancyGrid {
+        width: n,
+        height: n,
+        resolution: 0.2,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_quat: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        data: vec![0; (n * n) as usize],
+    };
+    for (radius, certified) in [(0.25, false), (1.0, true)] {
+        let run = |solver| {
+            let mut vi = ValueIterator::new(tsudanuma_actions(), 1);
+            vi.set_map_with_occupancy_grid(&grid, 60, 0.0, 0.0, radius, 20);
+            vi.set_goal(4.15, 4.15, 0); // セル (20, 20) の中
+            assert!(solve(&mut vi, solver, 100_000).converged);
+            vi.states
+                .iter()
+                .filter(|s| (s.ix - 20).abs().max((s.iy - 20).abs()) >= 12)
+                .map(|s| s.total_cost)
+                .min()
+                .unwrap()
+        };
+        assert_eq!(
+            goal_region_spreads(&tsudanuma_actions(), 0.2, 60, radius, 20),
+            certified
+        );
+        let expected = run(U64Solver::Reference);
+        assert!(
+            expected < MAX_COST,
+            "both radii admit stochastic paths to the goal"
+        );
+        assert_eq!(run(U64Solver::Frontier2DSparse), expected, "{radius}");
+    }
 }

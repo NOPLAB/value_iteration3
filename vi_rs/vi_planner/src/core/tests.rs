@@ -3,8 +3,11 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 // compact 側だけが使う型は core::compact へ移したので、テストからは直接入れる。
 use vi_lib::msg::Quaternion;
+use vi_lib::{LocalShape, LocalShapeConfig};
 use vi_lib::params::{MAX_COST, PROB_BASE_BIT};
 use vi_lib::solvers::frontier2d_sparse_compact::{CompactSink, RamSink};
+
+mod map_extension;
 
 const RES: f64 = 0.05;
 
@@ -21,6 +24,7 @@ fn actions() -> Vec<Action> {
 
 fn build(size: i32) -> BuildParams {
     BuildParams {
+        static_costmap: None,
         grid: OccupancyGrid {
             width: size,
             height: size,
@@ -32,11 +36,12 @@ fn build(size: i32) -> BuildParams {
         },
         actions: actions(),
         theta_cell_num: 60,
-        safety_radius: 0.1,
-        safety_radius_penalty: 30.0,
+        map_penalty_radius: 0.1,
+        map_penalty: 30.0,
         goal_margin_radius: 0.2,
         goal_margin_theta: 180,
         local_xy_range: 1.0,
+        local_shape: LocalShapeConfig { range_m: 1.0, ..Default::default() },
         patch_slack_cells: 2,
         repair_interior_cells: 16,
     }
@@ -44,11 +49,13 @@ fn build(size: i32) -> BuildParams {
 
 fn cfg() -> PlanConfig {
     PlanConfig {
+        scan_penalty_radius: 0.1,
+        scan_penalty: 10_000,
+        scan_collision_radius: 0.2,
+        map_extension: false,
         solver: U64Solver::Frontier2DSparse,
         max_solve_iter: 100_000,
         solve_chunk: 16,
-        goal_tolerance_xy: 0.25,
-        goal_tolerance_deg: 10.0,
         max_rollout_steps: 10_000,
         start_tolerance_cells: 10,
         path_spacing: RES,
@@ -60,7 +67,7 @@ fn cfg() -> PlanConfig {
         dwa_horizon_s: 1.0,
         dwa_n_v: 7,
         dwa_n_w: 11,
-        dwa_lethal_penalty: 2.0,
+        dwa_lethal_penalty: 0.0,
         mppi_samples: 256,
         mppi_lambda: 1.0,
         mppi_sigma_v: 0.0,
@@ -81,6 +88,184 @@ fn cfg_compact() -> PlanConfig {
 
 fn pose(x: f64, y: f64, yaw: f64) -> PoseView {
     PoseView { x, y, yaw_rad: yaw }
+}
+
+fn looping_plan(blocked: bool) -> (PlannerCore, PoseView, PoseView) {
+    let mut b = build(12);
+    b.grid.resolution = 0.3;
+    b.theta_cell_num = 12;
+    b.map_penalty = 10_000.0;
+    b.actions = vec![
+        Action::new("right arc", 0.3, -60.0, 0),
+        Action::new("left turn", 0.0, 60.0, 1),
+        Action::new("reverse", -0.3, 0.0, 2),
+        Action::new("forward", 0.9, 0.0, 3),
+    ];
+    let start = pose(1.72, 2.05, 0.0);
+    let goal = pose(2.62, 2.05, 0.0);
+    let mut field = ValueIteratorLocal::new(b.actions.clone(), 1);
+    field.base.set_map_with_occupancy_grid(&b.grid, b.theta_cell_num, 0.0, 0.0, 0.0, 0);
+    field.base.set_goal(goal.x, goal.y, 0);
+    for (x, heading, action) in [(5, 0, Some(0)), (6, 10, Some(1)), (6, 0, Some(2)), (8, 0, None)] {
+        let i = field.base.to_index(x, 6, heading) as usize;
+        let state = &mut field.base.states[i];
+        state.optimal_action = action;
+        state.final_state = action.is_none();
+        state.total_cost = if state.final_state { 0 } else { 10 << PROB_BASE_BIT };
+    }
+    if blocked {
+        // The only forward exit has free endpoints but crosses this occupied column.
+        for row in b.grid.data.chunks_exact_mut(12) {
+            row[7] = 100;
+        }
+    }
+    let mut core = PlannerCore::new(b, cfg());
+    core.cached = Some(CachedGoal {
+        goal_x: goal.x,
+        goal_y: goal.y,
+        goal_t_deg: 0,
+        field: Field::Dense(Box::new(field)),
+        partial: false,
+    });
+    (core, start, goal)
+}
+
+#[test]
+fn plan_reaches_goal_when_the_greedy_actions_return_to_the_same_pose() {
+    let (mut core, start, goal) = looping_plan(false);
+    let (path, _) = core.plan(start, goal, &AtomicBool::new(false)).expect("escape via forward");
+    assert_eq!(path.first().map(|p| (p.x, p.y)), Some((start.x, start.y)));
+    assert_eq!(path.last().map(|p| (p.x, p.y)), Some((goal.x, goal.y)));
+}
+
+#[test]
+fn plan_does_not_escape_by_jumping_a_wall_between_free_endpoints() {
+    let (mut core, start, goal) = looping_plan(true);
+    assert!(matches!(
+        core.plan(start, goal, &AtomicBool::new(false)),
+        Err(PlanError::Rollout(RolloutStatus::LoopDetected)),
+    ));
+}
+
+#[test]
+fn plan_recovery_checks_unprocessed_scan_at_its_observation_pose() {
+    let (mut core, start, goal) = looping_plan(false);
+    let cancel = AtomicBool::new(false);
+    let scan = LaserScan { ranges: vec![1.0], ..LaserScan::default() };
+    let observed_at = pose(2.32, 1.05, std::f64::consts::FRAC_PI_2);
+    let result = core.plan_with_recovery_scan(start, goal, &cancel, &mut |_| {}, || {
+        Some((scan, observed_at))
+    });
+    assert!(matches!(result, Err(PlanError::Rollout(RolloutStatus::LoopDetected))));
+    assert!(core.plan(start, goal, &cancel).is_ok(), "the plan-only scan must not modify the core");
+}
+
+#[test]
+fn cancelled_loop_recovery_does_not_publish_a_path() {
+    let (mut core, start, goal) = looping_plan(false);
+    assert!(matches!(
+        core.plan(start, goal, &AtomicBool::new(true)),
+        Err(PlanError::Cancelled),
+    ));
+}
+
+#[test]
+fn compact_goal_with_no_goal_states_is_rejected_without_caching() {
+    let mut b = build(40);
+    for row in b.grid.data.chunks_exact_mut(40).skip(16).take(9) {
+        row[16..25].fill(100);
+    }
+    let goal = pose(1.025, 1.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+
+    let result = core.prepare_goal(goal, &AtomicBool::new(false));
+
+    assert!(
+        matches!(result, Err(PlanError::NoGoalStates)),
+        "an empty value field cannot be used for following: {result:?}"
+    );
+    assert!(!core.is_cached_goal(goal));
+}
+
+#[test]
+fn compact_goal_with_only_goal_states_can_finish_in_place() {
+    let mut b = build(40);
+    b.grid.data.fill(100);
+    b.grid.data[20 * 40 + 20] = 0;
+    let goal = pose(1.025, 1.025, 0.0);
+    let mut core = PlannerCore::new(b, cfg_compact());
+
+    assert!(core.plan(goal, goal, &AtomicBool::new(false)).is_ok());
+}
+
+#[test]
+fn try_lock_until_waits_out_a_short_hold_but_not_past_the_deadline() {
+    let m = Arc::new(Mutex::new(0));
+    let held = lock(&m);
+    assert!(try_lock_until(&m, Instant::now()).is_none());
+    let waiter = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || {
+            try_lock_until(&m, Instant::now() + Duration::from_secs(10)).is_some()
+        })
+    };
+    drop(held);
+    assert!(waiter.join().unwrap(), "a released lock is taken before the deadline");
+}
+
+#[test]
+fn greedy_finishes_a_one_second_action_unless_it_becomes_unsafe() {
+    let goal = pose(3.525, 2.025, 0.0);
+    let start = pose(1.025, 2.025, 0.0);
+    let away = pose(1.025, 2.025, std::f64::consts::PI);
+    let solved = || {
+        let mut core = PlannerCore::new(build(80), cfg());
+        core.prepare_goal(goal, &AtomicBool::new(false)).expect("solve");
+        core.set_window(start);
+        core
+    };
+    let turn = solved().decide(away);
+    let core = solved();
+    let forward = core.decide_tick(start);
+    assert!(matches!(forward, Decision::Action { fw, .. } if fw > 0.0));
+    assert_ne!(turn, forward, "the fixture needs a different policy after turning");
+    // Ten ticks of 0.1 s make up the one second the action models.
+    for _ in 1..10 {
+        assert_eq!(core.decide_tick(away), forward, "a running action is finished");
+    }
+    assert_eq!(core.decide_tick(away), turn, "the next action starts after one second");
+
+    let mut core = solved();
+    assert_eq!(core.decide_tick(start), forward);
+    core.cfg.scan_penalty = 0;
+    // Inside the 0.3 m step plus the 0.2 m collision radius.
+    core.observe_scan(&LaserScan { ranges: vec![0.45], ..LaserScan::default() }, start);
+    assert_ne!(core.decide_tick(start), forward, "a blocked action is abandoned at once");
+}
+
+#[test]
+fn greedy_rejects_forward_motion_through_a_near_scan_hit() {
+    let mut build = build(80);
+    build.actions = vec![
+        Action::new("forward", 0.5, 0.0, 0),
+        Action::new("back", -0.2, 0.0, 1),
+        Action::new("right", 0.0, -30.0, 2),
+        Action::new("rightfw", 0.5, -30.0, 3),
+        Action::new("left", 0.0, 30.0, 4),
+        Action::new("leftfw", 0.5, 30.0, 5),
+    ];
+    let mut core = PlannerCore::new(build, PlanConfig { scan_penalty_radius: 0.4, ..cfg_compact() });
+    let robot = pose(1.025, 2.025, 0.0);
+    core.prepare_goal(pose(3.525, 2.025, 0.0), &AtomicBool::new(false)).unwrap();
+    core.set_window(robot);
+    assert_eq!(core.decide(robot), Decision::Action { id: Some(0), fw: 0.5, rot_deg: 0.0 });
+
+    let scan = LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.05] };
+    core.observe_scan(&scan, robot);
+    core.refine_passes(20);
+
+    let decision = core.decide(robot);
+    assert!(matches!(decision, Decision::Action { fw, .. } if fw <= 0.0), "{decision:?}");
 }
 
 /// この統合の本題: 広域 (plan) と狭域 (decide) が **1 回の solve** を
@@ -204,7 +389,7 @@ fn compact_recenters_repeatedly_with_an_interior_patch() {
         Action::new("leftfw", 0.3333, 20.0, 5),
     ];
     b.goal_margin_radius = 0.5; // セルサイズに比例 (overrides と同じ)
-    b.safety_radius_penalty = 1.0;
+    b.map_penalty = 1.0;
 
     let mut core = PlannerCore::new(b, cfg_compact());
     let cancel = AtomicBool::new(false);
@@ -507,6 +692,41 @@ fn compact_with_mmap_sink_follows() {
 }
 
 #[test]
+fn compact_mmap_does_not_allocate_states_for_blocked_cells() {
+    let dir = std::env::temp_dir().join(format!("vi_compact_blocked_{}", std::process::id()));
+    let cfg = PlanConfig {
+        compact_sink_dir: Some(dir.clone()),
+        compact_sink_gen: Some(Arc::new(AtomicU64::new(0))),
+        ..cfg_compact()
+    };
+    let mut build = build(64);
+    let mut pixels = vec![0; 64 * 64];
+    for (row, costs) in build.grid.data.chunks_exact_mut(64).zip(pixels.chunks_exact_mut(64)) {
+        row[61] = -1;
+        row[62] = 100;
+        costs[63] = vi_lib::static_costmap::NO_ENTRY;
+    }
+    build.static_costmap = Some(Arc::new(
+        vi_lib::static_costmap::StaticCostmap::new(&build.grid, pixels, 1, 0.0).expect("costmap"),
+    ));
+    let stored_states = 61 * 64 * u64::try_from(build.theta_cell_num).expect("positive headings");
+    let mut core = PlannerCore::new(build, cfg);
+    let cancel = AtomicBool::new(false);
+    core.prepare_goal(pose(2.0, 2.0, 0.0), &cancel).expect("solve");
+    let sink_dir = dir.join("gen0");
+    assert_eq!(
+        std::fs::metadata(sink_dir.join("compact_value.bin")).expect("value file").len(),
+        stored_states * 8,
+    );
+    assert_eq!(
+        std::fs::metadata(sink_dir.join("compact_action.bin")).expect("action file").len(),
+        stored_states * 4,
+    );
+    drop(core);
+    std::fs::remove_dir(dir).expect("drop removes the sink generation");
+}
+
+#[test]
 fn plans_and_caches_for_same_goal() {
     let mut core = PlannerCore::new(build(64), cfg());
     let cancel = AtomicBool::new(false);
@@ -536,8 +756,9 @@ fn is_cached_goal_tracks_the_replacement() {
     assert!(!core.is_cached_goal(followed), "nothing solved yet");
     core.prepare_goal(followed, &cancel).expect("solve");
     assert!(core.is_cached_goal(followed));
-    // 許容差内のゆらぎは同一ゴール扱い。
-    assert!(core.is_cached_goal(pose(2.05, 2.0, 0.0)));
+    // 近くても位置や向きが異なれば別ゴール。
+    assert!(!core.is_cached_goal(pose(2.05, 2.0, 0.0)));
+    assert!(!core.is_cached_goal(pose(2.0, 2.0, 5.0_f64.to_radians())));
 
     // 広域側が別ゴールを解くとキャッシュが差し替わる。
     core.plan(pose(0.6, 0.6, 0.0), pose(0.8, 2.4, 0.0), &cancel).expect("new goal");
@@ -628,6 +849,7 @@ fn visualization_grids_match_geometry() {
     let g = core.value_grid(60).expect("full grid");
     assert_eq!((g.width, g.height), (64, 64));
     assert_eq!(g.data.len(), 64 * 64);
+    assert_grid_rows(&core, &g);
 
     // 地図端 (原点) にウィンドウ → min 側がクランプされ 21x21
     // (local_ixy_range = 1.0m / 0.05m = 20)。
@@ -654,6 +876,7 @@ fn compact_visualization_grids_match_geometry() {
     let g = core.value_grid(60).expect("full grid");
     assert_eq!((g.width, g.height), (64, 64));
     assert_eq!(g.data.len(), 64 * 64);
+    assert_grid_rows(&core, &g);
 
     let robot = pose(1.0, 1.0, 0.0);
     core.set_window(robot);
@@ -663,6 +886,23 @@ fn compact_visualization_grids_match_geometry() {
     // だけ 21x21 にクランプされる (visualization_grids_match_geometry 参照)。
     assert_eq!((w.width, w.height), (41, 41));
     assert!(w.data.iter().all(|&v| (-1..=100).contains(&i32::from(v))));
+}
+
+fn assert_grid_rows(core: &PlannerCore, full: &OccupancyGrid) {
+    for rows in [0..1, 7..11, 63..70] {
+        let (_, part, height) = core.value_grid_rows(rows.clone(), 60).expect("rows");
+        let end = rows.end.min(height);
+        assert_eq!(height, full.height as usize);
+        assert_eq!(part.width, full.width);
+        assert_eq!(part.height as usize, end - rows.start);
+        assert_eq!(
+            part.data,
+            full.data[rows.start * full.width as usize..end * full.width as usize],
+        );
+        let expected_y = full.origin_y + rows.start as f64 * full.resolution;
+        assert!((part.origin_y - expected_y).abs() < 1e-9);
+    }
+    assert!(core.value_grid_rows(64..65, 60).is_none());
 }
 
 /// スキャンで注入された local_penalty が、ローカル反復を経て「ヒット帯へ
@@ -694,7 +934,7 @@ fn scan_penalty_raises_upstream_value() {
         let vi = core.local().unwrap();
         let (hx, hy, _) = pose_to_cell(&vi.base, 1.5, 1.0, 0.0);
         let hit = vi.base.to_index(hx, hy, 0) as usize;
-        assert_eq!(vi.base.states[hit].local_penalty, 2048u64 << PROB_BASE_BIT);
+        assert_eq!(vi.base.states[hit].local_penalty, 10_000u64 << PROB_BASE_BIT);
     }
 
     core.refine_passes(5);
@@ -763,18 +1003,16 @@ fn observe_scan_gated_attenuates_injection() {
     let vi = core.local().unwrap();
     let (hx, hy, _) = pose_to_cell(&vi.base, 1.5, 1.0, 0.0);
     let hit = vi.base.to_index(hx, hy, 0) as usize;
-    assert_eq!(vi.base.states[hit].local_penalty, 256u64 << PROB_BASE_BIT);
+    assert_eq!(vi.base.states[hit].local_penalty, 1250u64 << PROB_BASE_BIT);
 }
 
-/// penalty 表が `set_local_cost` の書く値を**丸めずに**持てること
-/// (1 B/セルで足りる根拠 = 2 の冪しか来ない)。
+/// Arbitrary configured strengths and their fixed-point decay remain exact.
 #[test]
 fn penalty_overlay_is_exact_for_every_value_set_local_cost_writes() {
     let mut ov = PenaltyOverlay::new(4, 3);
     assert_eq!(ov.get(0, 0), 0, "初期値は penalty 無し");
 
-    // set_local_cost が書くのは 2048<<PROB_BASE_BIT と、その半減列だけ。
-    let mut v = 2048u64 << PROB_BASE_BIT;
+    let mut v = 10_000u64 << PROB_BASE_BIT;
     let mut seen = 0;
     while v > 0 {
         ov.set(1, 2, v);
@@ -782,7 +1020,7 @@ fn penalty_overlay_is_exact_for_every_value_set_local_cost_writes() {
         v /= 2;
         seen += 1;
     }
-    assert_eq!(seen, 30, "2^29 から 1 まで 30 段");
+    assert_eq!(seen, 32);
 
     ov.set(1, 2, 0);
     assert_eq!(ov.get(1, 2), 0);
@@ -934,7 +1172,7 @@ fn compact_penalty_survives_a_patch_recenter() {
     };
     assert_eq!(
         core.penalty.as_ref().unwrap().get(hgx, hgy),
-        2048u64 << PROB_BASE_BIT,
+        10_000u64 << PROB_BASE_BIT,
         "ヒット帯の penalty が表に載ること"
     );
     let raised = {
@@ -955,7 +1193,7 @@ fn compact_penalty_survives_a_patch_recenter() {
     let (p0x, p0y) = p.at.unwrap();
     let idx = p.vi.base.to_index(hgx - p0x, hgy - p0y, 0) as usize;
     let s = &p.vi.base.states[idx];
-    assert_eq!(s.local_penalty, 2048u64 << PROB_BASE_BIT, "penalty が復元されること");
+    assert_eq!(s.local_penalty, 10_000u64 << PROB_BASE_BIT, "penalty が復元されること");
     assert_eq!(s.total_cost, raised, "sink から上がった値のまま起きること");
 
     // 起こし直した場でもう一度回しても値は戻らない (penalty が効いているため)。
@@ -1017,6 +1255,62 @@ fn compact_commit_writes_nothing_when_the_window_is_settled() {
     assert!(writes.load(Ordering::Relaxed) > 0, "動いたぶんは書くこと");
 }
 
+/// 窓の形が**プランナ側**の掃き (`refine_pass_until`) と可視化 (`window_value_grid`)
+/// にも効いていること。vi_lib の `in_local_area` そのものは local.rs で見ているが、
+/// この 2 つはそことは別の、ここにあるループなので別に押さえる。
+#[test]
+fn window_shape_masks_the_local_sweep_and_the_viz_grid() {
+    // pose(1.6, 1.6) → 中心セル 32、半径 1.0 m = 20 セル → 外接矩形 12..=52。
+    // 角 (52,52) は円の外 (中心から 29 セル)、(51,32) は円の中。
+    let corner = (52, 52);
+    let on_axis = (51, 32);
+    let value_at = |c: &PlannerCore, (ix, iy): (i32, i32)| {
+        let vi = c.local().unwrap();
+        vi.base.states[vi.base.to_index(ix, iy, 0) as usize].total_cost
+    };
+    for shape in [LocalShape::Square, LocalShape::Circle] {
+        let mut b = build(64);
+        b.local_shape = LocalShapeConfig { shape, range_m: 1.0, ..Default::default() };
+        let mut core = PlannerCore::new(b, cfg());
+        let cancel = AtomicBool::new(false);
+        core.prepare_goal(pose(2.0, 2.0, 0.0), &cancel).expect("solve");
+        let robot = pose(1.6, 1.6, 0.0);
+        core.set_window(robot);
+        core.refine_passes(2); // 均す
+
+        let before = (value_at(&core, corner), value_at(&core, on_axis));
+        // 外接矩形いっぱいに penalty を立てる。掃かれたセルだけ値が上がる
+        // (`value_iteration_at` は遷移先の local_penalty を読むので、矩形を
+        // まるごと塗れば矩形内のどのセルも必ず動く)。
+        {
+            let vi = core.local_mut().unwrap();
+            let nt = vi.base.cell_num_t;
+            assert_eq!((vi.local_ix_min, vi.local_ix_max), (12, 52), "{shape:?}: 外接矩形");
+            for ix in vi.local_ix_min..=vi.local_ix_max {
+                for iy in vi.local_iy_min..=vi.local_iy_max {
+                    for it in 0..nt {
+                        let i = vi.base.to_index(ix, iy, it) as usize;
+                        vi.base.states[i].local_penalty = 2048u64 << PROB_BASE_BIT;
+                    }
+                }
+            }
+        }
+        core.refine_passes(1);
+        let after = (value_at(&core, corner), value_at(&core, on_axis));
+        assert!(after.1 > before.1, "{shape:?}: マスクの中は掃かれること");
+
+        let grid = core.window_value_grid(robot, 0).expect("viz grid");
+        let at_corner = grid.data[((corner.1 - 12) * grid.width + (corner.0 - 12)) as usize];
+        if shape == LocalShape::Square {
+            assert!(after.0 > before.0, "square: 角も掃かれること (本家の矩形)");
+            assert_ne!(at_corner, -1, "square: 角も描かれること");
+        } else {
+            assert_eq!(after.0, before.0, "circle: 角は掃かないこと");
+            assert_eq!(at_corner, -1, "circle: 角は未知 = 窓の形が見えること");
+        }
+    }
+}
+
 /// 障害物・ペナルティ変化の無いウィンドウは 1 パスで Δ=0 になり、
 /// refine_for が予算を使い切らず早期リターンすること。
 #[test]
@@ -1059,10 +1353,14 @@ fn decide_borrows_action_from_neighbors() {
         patch: core.patch.take(),
         penalty: core.penalty.take(),
         repair: core.repair.take(),
+        sweep: Default::default(),
         dirty: false,
         prefetch: None,
         solve_only: false,
         follow: strict_follow,
+        global: global::Manager::default(),
+        scan_collision: ScanCollision::default(),
+        running_action: Mutex::new(None),
     };
     assert_eq!(strict_core.decide(on_obstacle), Decision::NoAction);
     // tolerance 4 (0.2m) なら近傍の行動を借りられる。
@@ -1074,10 +1372,14 @@ fn decide_borrows_action_from_neighbors() {
         patch: strict_core.patch,
         penalty: strict_core.penalty,
         repair: strict_core.repair,
+        sweep: Default::default(),
         dirty: false,
         prefetch: None,
         solve_only: false,
         follow: relaxed_follow,
+        global: global::Manager::default(),
+        scan_collision: ScanCollision::default(),
+        running_action: Mutex::new(None),
     };
     assert!(matches!(relaxed_core.decide(on_obstacle), Decision::Action { .. }));
 }
@@ -1146,23 +1448,147 @@ fn corridor(size: i32, y_lo: i32, y_hi: i32) -> BuildParams {
     b
 }
 
-/// 全域掃きを `n` 回まわす (カーソルは持ち回す = ロックを手放しながら進める形)。
-fn sweep_n(core: &mut PlannerCore, cur: &mut SweepCursor, n: usize) {
-    for _ in 0..n {
-        while !core.sweep_global(cur, usize::MAX).1 {}
+fn add_cost_layer(build: &mut BuildParams, multiplier: f64, pixel: impl Fn(i32, i32) -> u8) {
+    let mut cells = Vec::new();
+    for y in 0..build.grid.height {
+        for x in 0..build.grid.width {
+            cells.push(pixel(x, y));
+        }
+    }
+    let layer = vi_lib::static_costmap::StaticCostmap::new(&build.grid, cells, 1, multiplier)
+        .expect("valid test costmap");
+    build.static_costmap = Some(Arc::new(layer));
+}
+
+#[test]
+fn static_cost_changes_the_route_when_a_detour_is_cheaper() {
+    for config in [cfg(), cfg_compact()] {
+        for multiplier in [0.0, 2.0] {
+            let mut b = build(64);
+            add_cost_layer(&mut b, multiplier, |x, y| {
+                if (26..=37).contains(&x) && (16..=25).contains(&y) { 5 } else { 0 }
+            });
+            let mut core = PlannerCore::new(b, config.clone());
+            let (route, _) = core
+                .plan(pose(0.425, 1.025, 0.0), pose(2.675, 1.025, 0.0), &AtomicBool::new(false))
+                .expect("both routes are reachable");
+            let uses_shortcut = route.iter().any(|p| {
+                (1.35..1.85).contains(&p.x) && (0.85..1.25).contains(&p.y)
+            });
+            assert_eq!(uses_shortcut, multiplier == 0.0, "{:?}, {multiplier}", config.solver);
+        }
     }
 }
 
+#[test]
+fn soft_cost_preserves_the_only_passage_and_its_cost_in_local_patches() {
+    for config in [cfg(), cfg_compact()] {
+        let mut b = corridor(48, 15, 25);
+        b.map_penalty = 0.0;
+        add_cost_layer(&mut b, 2.0, |x, _| if (17..=22).contains(&x) { 5 } else { 0 });
+        let start = pose(0.525, 1.025, 0.0);
+        let mut core = PlannerCore::new(b, config);
+        let (route, _) = core
+            .plan(start, pose(1.975, 1.025, 0.0), &AtomicBool::new(false))
+            .expect("the soft-cost strip is passable");
+        assert!(route.iter().any(|p| (0.9..1.1).contains(&p.x)));
+        core.set_window(start);
+        let local = core.local().expect("follow field");
+        let (x, y, t) = pose_to_cell(&local.base, 1.025, 1.025, 0.0);
+        let state = &local.base.states[local.base.to_index(x, y, t) as usize];
+        assert!(state.free);
+        assert_eq!(state.penalty, 11 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
+fn administrative_exclusion_does_not_inflate_wall_costs() {
+    for config in [cfg(), cfg_compact()] {
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 2.0, |x, y| match (x, y) {
+            (14, 16) => 255,
+            (15, 16) => 5,
+            _ => 0,
+        });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        let local = core.local().expect("follow field");
+        let cell = |ix, iy| {
+            let x = (f64::from(ix) + 0.5) * RES;
+            let y = (f64::from(iy) + 0.5) * RES;
+            let (x, y, t) = pose_to_cell(&local.base, x, y, 0.0);
+            let state = &local.base.states[local.base.to_index(x, y, t) as usize];
+            (state.free, state.penalty / vi_lib::params::PROB_BASE)
+        };
+        assert!(!cell(14, 16).0);
+        assert_eq!(cell(13, 16), (true, 1));
+        assert_eq!(cell(15, 16), (true, 11));
+        assert_eq!(cell(23, 16), (true, 10_001));
+    }
+}
+
+#[test]
+fn uncertainty_margin_expands_physical_walls_but_not_administrative_exclusions() {
+    for mut config in [cfg(), cfg_compact()] {
+        config.sigma_margin_gain = 1.0;
+        let mut b = build(48);
+        b.map_penalty = 10_000.0;
+        b.grid.data[16 * 48 + 24] = 100;
+        add_cost_layer(&mut b, 0.0, |x, y| if (x, y) == (14, 16) { 255 } else { 0 });
+        let mut core = PlannerCore::new(b, config);
+        core.prepare_goal(pose(1.975, 1.325, 0.0), &AtomicBool::new(false)).expect("solve");
+        core.set_window(pose(0.925, 0.825, 0.0));
+        core.inflate_by_sigma(0.15);
+        let local = core.local().expect("follow field");
+        let penalty = |ix| {
+            let (x, y, t) = pose_to_cell(&local.base, (f64::from(ix) + 0.5) * RES, 0.825, 0.0);
+            local.base.states[local.base.to_index(x, y, t) as usize].local_penalty
+        };
+        assert_eq!(penalty(10), 0);
+        assert_eq!(penalty(28), 10_000 * vi_lib::params::PROB_BASE);
+    }
+}
+
+#[test]
+fn no_entry_strip_cannot_be_jumped_even_at_zero_multiplier() {
+    for mut config in [cfg(), cfg_compact()] {
+        config.scan_collision_radius = 0.01;
+        let mut b = corridor(48, 15, 25);
+        b.map_penalty = 0.0;
+        add_cost_layer(&mut b, 0.0, |x, _| if x == 19 { 255 } else { 0 });
+        let mut core = PlannerCore::new(b, config);
+        let start = pose(0.875, 1.025, 0.0);
+        assert!(core.permits_motion(start, 0.05, 0.0));
+        assert!(!core.permits_motion(start, 0.2, 0.0));
+        assert!(core.plan(start, pose(1.975, 1.025, 0.0), &AtomicBool::new(false)).is_err());
+    }
+}
+
+/// 全域伝播を不動点まで進める (掃きスレッドの呼び出し規約と同じ:
+/// `done` まで繰り返す)。戻り値は消費した呼び出し回数。
+fn propagate(core: &mut PlannerCore) -> usize {
+    let mut calls = 0;
+    while core.is_dirty() {
+        core.sweep_global(usize::MAX);
+        calls += 1;
+        assert!(calls < 100_000, "全域伝播が終わらない");
+    }
+    calls
+}
+
 /// **この機能の本題。** 狭域が注入した local_penalty は、ローカル精密化だけでは
-/// ウィンドウ (±1m) の外へ出ない。全域掃きを通して初めて広域の価値関数が動く。
+/// ウィンドウ (±1m) の外へ出ない。全域伝播を通して初めて広域の価値関数が動く。
 ///
 /// 通路の真ん中を塞ぎ、ウィンドウの外にある西側のセルの価値を 3 時点で見る:
-/// solve 直後 → 局所精密化の後 (変わらない) → 全域掃きの後 (上がる)。
+/// solve 直後 → 局所精密化の後 (変わらない) → 全域伝播の後 (上がる)。
 ///
-/// **1 掃きで届く**ことを見ている。この地図での実測は 1 掃き目で +12%、30 掃きで
-/// ほぼ収束、数値的な完全収束 (Δ=0) は約 80 掃き。運用上は収束を待つ必要はない —
-/// 掃くたび不動点へ単調に近づき、経路が変わるのは遥かに手前なので、背景掃きは
-/// 予算内で回し続ければよい (`sweep_global` の呼び出し規約)。
+/// 伝播 1 回でそのまま不動点まで行くので、2 回目は何もせずに返る (印が落ちている)。
+/// かつては地図を丸ごと掃く実装で、1 掃き = 1 パスだったため「1 掃きで +12%、
+/// 30 掃きでほぼ収束、Δ=0 まで約 80 掃き」という刻みだった。いまは能動集合が
+/// 空になるまでを 1 回と数えるので、刻みではなく到達点を見る。
 #[test]
 fn local_penalty_reaches_the_global_field_only_after_a_global_sweep() {
     // 通路は iy 20..=30 (0.55m 幅)、ゴールは東の端。
@@ -1202,22 +1628,15 @@ fn local_penalty_reaches_the_global_field_only_after_a_global_sweep() {
     );
     assert!(core.is_dirty(), "狭域が場を動かしたら印が立つこと");
 
-    // 1 掃きで広域に届くこと。
-    let mut cur = SweepCursor::default();
-    sweep_n(&mut core, &mut cur, 1);
-    let after_one = value_at(&core, west);
-    assert!(
-        after_one > before,
-        "1 掃きで広域の価値が上がっていること: before={before}, after={after_one}"
-    );
+    // 伝播 1 回で広域に届き、そこが不動点であること。
+    propagate(&mut core);
+    let after = value_at(&core, west);
+    assert!(after > before, "全域へ伝播していない: before={before}, after={after}");
+    assert!(!core.is_dirty(), "不動点に達したら印は落ちること");
 
-    // 掃くほど不動点へ近づく (単調)。
-    sweep_n(&mut core, &mut cur, 29);
-    let after_thirty = value_at(&core, west);
-    assert!(
-        after_thirty > after_one,
-        "掃くほど不動点へ近づくこと: 1 掃き={after_one}, 30 掃き={after_thirty}"
-    );
+    // 2 回目は何もしない (空回りしていたらここで気づく)。
+    assert_eq!(propagate(&mut core), 0, "不動点のあとに掃く仕事は無いこと");
+    assert_eq!(value_at(&core, west), after, "2 回目で値が動かないこと");
 }
 
 /// 新しい不動点に達したら印が落ちて掃きが止まること (背景スレッドが収束後も
@@ -1235,76 +1654,127 @@ fn sweeping_stops_once_the_field_settles() {
     core.refine_for(Duration::from_secs(5));
     assert!(core.is_dirty());
 
-    let mut cur = SweepCursor::default();
-    let mut sweeps = 0;
-    while core.is_dirty() && sweeps < 500 {
-        if core.sweep_global(&mut cur, usize::MAX).1 {
-            sweeps += 1;
-        }
-    }
+    let calls = propagate(&mut core);
     assert!(!core.is_dirty(), "新しい不動点に達したら印は落ちること");
-    assert!(sweeps > 0 && sweeps < 500, "有限回で収束すること (sweeps={sweeps})");
+    assert!(calls > 0, "少なくとも 1 チャンクは掃くこと");
+    core.observe_scan(&scan, robot);
+    assert!(!core.is_dirty(), "同じ入力の再注入で伝播を再開しないこと");
+    core.observe_scan_gated(&scan, robot, 1);
+    assert!(core.is_dirty(), "値を反復する前でも入力コストの変更は伝播させること");
 }
 
-/// カーソルを持ち回してチャンクに切っても、1 掃きの結果は一気に掃いたときと
-/// 同じになること (ロックを手放しながら進めるための性質)。
+/// 走行中のスキャンで経路の先のコストが上がっても、次の判断が止まらないこと。
+/// 19F 実機では罰則が増えるたびに経路の先の方策が無効化され、`decide` が
+/// 1〜2 tick だけ NoAction を返して /cmd_vel_nav が小刻みに止まっていた。
+#[test]
+fn a_scan_hit_ahead_does_not_stop_the_next_decision() {
+    let mut core = PlannerCore::new(corridor(64, 20, 30), cfg());
+    core.prepare_goal(pose(2.8, 1.25, 0.0), &AtomicBool::new(false)).expect("solve");
+    let robot = pose(1.5, 1.25, 0.0);
+    core.set_window(robot);
+    assert!(matches!(core.decide(robot), Decision::Action { fw, .. } if fw > 0.0));
+    let ahead = LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.65] };
+    core.observe_scan(&ahead, robot);
+    // 全域ワーカーが次の仕事を取り出した直後 (まだ走らせていない) の判断。
+    let job = (0..1_000).find_map(|_| core.prepare_global_job(usize::MAX));
+    assert!(job.is_some(), "fixture: the global worker must get work");
+    let decision = core.decide(robot);
+    assert!(matches!(decision, Decision::Action { .. }), "{decision:?}");
+}
+
+/// 通路を塞いだ場を、窓ごと動かしてから伝播させる。テストごとに同じ状況を作る。
+fn blocked_corridor(size: i32, robot: PoseView) -> PlannerCore {
+    let mut core = PlannerCore::new(corridor(size, 20, 30), cfg());
+    let cancel = AtomicBool::new(false);
+    core.prepare_goal(pose(2.8, 1.25, 0.0), &cancel).expect("solve");
+    core.set_window(robot);
+    for k in -3..=3 {
+        let scan = LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.55] };
+        core.observe_scan(&scan, pose(robot.x, robot.y, k as f64 * 0.12));
+    }
+    core.refine_for(Duration::from_secs(5));
+    core
+}
+
+/// チャンクに切っても伝播の結果は一気に回したときと同じになること
+/// (ロックを手放しながら進めるための性質)。
 #[test]
 fn chunked_sweeping_covers_the_same_cells_as_one_pass() {
-    let goal = pose(2.0, 2.0, 0.0);
-    let cancel = AtomicBool::new(false);
+    let robot = pose(1.5, 1.25, 0.0);
 
-    let mut whole = PlannerCore::new(build(48), cfg());
-    whole.prepare_goal(goal, &cancel).expect("solve");
-    let mut cur = SweepCursor::default();
-    let (_, done) = whole.sweep_global(&mut cur, usize::MAX);
-    assert!(done, "max_cells が全体以上なら 1 回で掃き終わること");
+    let mut whole = blocked_corridor(64, robot);
+    assert!(whole.is_dirty(), "掃く仕事がないと比較にならない");
+    propagate(&mut whole);
 
-    let mut chunked = PlannerCore::new(build(48), cfg());
-    chunked.prepare_goal(goal, &cancel).expect("solve");
-    let mut cur = SweepCursor::default();
-    let mut chunks = 0;
-    loop {
-        let (_, done) = chunked.sweep_global(&mut cur, 1000);
-        chunks += 1;
-        if done {
-            break;
-        }
-        assert!(chunks < 10_000, "チャンク掃きが終わらない");
-    }
-    assert!(chunks > 1, "1000 セル刻みなら複数チャンクに分かれること");
+    let mut chunked = blocked_corridor(64, robot);
+    let chunks = propagate(&mut chunked);
+    assert!(chunks > 1, "刻まずに終わったら「チャンクに切っても」を見ていない");
 
     let (a, b) = (whole.local().unwrap(), chunked.local().unwrap());
     assert_eq!(
         a.base.states.iter().map(|s| s.total_cost).collect::<Vec<_>>(),
         b.base.states.iter().map(|s| s.total_cost).collect::<Vec<_>>(),
-        "チャンクに切っても 1 掃きの結果は変わらないこと"
+        "チャンクに切っても伝播の結果は変わらないこと"
     );
 }
 
-/// 1 掃き終わるごとに掃き順を次へ回すこと (伝播方向が偏らないように)。
+/// **能動集合であることの本題**: 1 回の伝播の仕事量が、**実際に値が動いたセル数**に
+/// 比例すること (地図の広さではなく)。
+///
+/// かつてここは地図を丸ごと Gauss–Seidel していて、窓ひとつぶんの変化にも毎回
+/// nx·ny·nθ 状態を掃き、しかも不動点まで数十周した。いまは値が動いたセルを遷移の
+/// 届く距離だけ膨張させた範囲しか掃かない。
+///
+/// 見るのは絶対量ではなく**比**。「影響範囲が狭ければ安い」は地図とシナリオ次第で
+/// (開けた地図でゴール手前を塞げば影響範囲は地図の大半になる)、比のほうが実装の
+/// 性質そのものを表す。実測 (この地図): 64/96/128 角で 1 セルあたり 13.9 / 11.3 /
+/// 11.1 訪問 — 地図が 4 倍になっても比は動かない。上限 30 はその倍以上の余裕で、
+/// 「全域を毎ラウンド掃く」実装に戻ったら (比が周回数まで跳ねて) 落ちる。
 #[test]
-fn sweeps_rotate_through_the_sweep_orders() {
-    let mut core = PlannerCore::new(build(32), cfg());
-    let cancel = AtomicBool::new(false);
-    core.prepare_goal(pose(1.0, 1.0, 0.0), &cancel).expect("solve");
-    let orders = core.local().unwrap().base.sweep_orders.len();
-    assert!(orders > 1);
+fn a_propagation_costs_in_proportion_to_what_actually_changed() {
+    for size in [64, 128] {
+        let mut core = PlannerCore::new(build(size), cfg());
+        let cancel = AtomicBool::new(false);
+        core.prepare_goal(pose(0.5, 0.5, 0.0), &cancel).expect("solve");
 
-    let mut cur = SweepCursor::default();
-    for i in 0..orders {
-        assert_eq!(cur.order, i, "掃き順は 1 掃きごとに進むこと");
-        let (_, done) = core.sweep_global(&mut cur, usize::MAX);
-        assert!(done);
+        let robot = pose(1.5, 1.5, 0.0);
+        core.set_window(robot);
+        for k in -3..=3 {
+            let scan = LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.4] };
+            core.observe_scan(&scan, pose(robot.x, robot.y, k as f64 * 0.12));
+        }
+        core.refine_for(Duration::from_secs(5));
+        assert!(core.is_dirty(), "狭域が場を動かしていないと何も測れない");
+
+        let before = dense_values(&core);
+        propagate(&mut core);
+        let after = dense_values(&core);
+        let (visits, unit) = core.sweep_work();
+        assert_eq!(unit, "cells", "密経路の単位はセル");
+
+        let (nx, ny, nt) = {
+            let vi = core.local().unwrap();
+            let b = &vi.base;
+            (b.cell_num_x as usize, b.cell_num_y as usize, b.cell_num_t as usize)
+        };
+        // 値が動いた 2D セル数 (θ 層はまとめて 1 セルと数える = 訪問の単位に合わせる)。
+        let moved = (0..nx * ny)
+            .filter(|c| (0..nt).any(|t| before[c * nt + t] != after[c * nt + t]))
+            .count();
+        assert!(moved > 0, "[{size}] 何も動いていないなら比が測れない");
+        assert!(moved < nx * ny, "[{size}] 地図が丸ごと動いたら「影響範囲」の話にならない");
+        assert!(
+            visits < moved * 30,
+            "[{size}] 動いた {moved} セルに対して訪問が {visits} — 能動集合が効いていない"
+        );
     }
-    assert_eq!(cur.order, 0, "一周したら戻ること");
 }
 
 /// 修復を待ち行列が空になるまで進める。戻り値は消費したタイル訪問数。
 fn repair_until_settled(core: &mut PlannerCore, max_visits: usize) -> usize {
-    let mut cur = SweepCursor::default();
     let mut visits = 0;
     while core.is_dirty() && visits < max_visits {
-        core.sweep_global(&mut cur, usize::MAX);
+        core.sweep_global(usize::MAX);
         visits += 1;
     }
     assert!(!core.is_dirty(), "{max_visits} 訪問では修復が終わらない");
@@ -1345,10 +1815,9 @@ fn compact_global_propagation_matches_the_dense_global_sweep() {
         vi.base.states[vi.base.to_index(west.0, west.1, west.2) as usize].total_cost
     };
     block(&mut dense);
-    let mut cur = SweepCursor::default();
     let mut sweeps = 0;
     while dense.is_dirty() && sweeps < 400 {
-        if dense.sweep_global(&mut cur, usize::MAX).1 {
+        if dense.sweep_global(usize::MAX).1 {
             sweeps += 1;
         }
     }
@@ -1384,8 +1853,9 @@ fn compact_global_propagation_matches_the_dense_global_sweep() {
 /// 上のパリティ試験は「compact が密と同じ不動点に落ちる」ことしか見ていない。
 /// 実機で確かめたいのはその手前の「不動点が実用的な量だけ動く」ほうなので、
 /// 追従 1 tick + 修復数枚を交互に回す (掃きスレッドの duty そのもの) 形で
-/// 遠方の値を追う。実測 13 → 38 ステップ、119 ラウンド (= 12 秒相当) /
-/// タイル訪問 358 回で落ち着く。
+/// 遠方の値を追う。実測 13 → 122 ステップ、330 ラウンド (= 33 秒相当) /
+/// タイル訪問 991 回で落ち着く。方策を無効化しないので、上がった値は
+/// 探きのたびに少しずつ (1 ラウンド約 0.4 ステップ) 上がる。
 ///
 /// **塞ぎ方で桁が変わる**。通路の一部だけを塞ぐと迂回できてしまい遠方の値は
 /// ほとんど動かない (別測定: 幅 2m の通路を幅 0.4m だけ塞いで +0.75 ステップ
@@ -1415,10 +1885,9 @@ fn a_full_width_block_raises_the_value_far_outside_the_window() {
     let ranges: Vec<f64> = (0..37).map(|i| 0.55 / (a0 + inc * i as f64).cos()).collect();
     let scan = LaserScan { angle_min: a0, angle_increment: inc, ranges };
 
-    let mut cur = SweepCursor::default();
     let mut visits = 0usize;
     let mut settled = None;
-    for round in 0..300 {
+    for round in 0..400 {
         core.set_window(robot);
         core.observe_scan(&scan, robot);
         core.refine_for(Duration::from_secs(5));
@@ -1427,7 +1896,7 @@ fn a_full_width_block_raises_the_value_far_outside_the_window() {
             if !core.is_dirty() {
                 break;
             }
-            core.sweep_global(&mut cur, usize::MAX);
+            core.sweep_global(usize::MAX);
             visits += 1;
         }
         if !core.is_dirty() {
@@ -1439,7 +1908,7 @@ fn a_full_width_block_raises_the_value_far_outside_the_window() {
     let steps = |v: u64| v / 262144;
     assert!(
         settled.is_some(),
-        "300 ラウンド (= 30 秒相当) で伝播が落ち着くこと (訪問 {visits} 回)"
+        "400 ラウンド (= 40 秒相当) で伝播が落ち着くこと (訪問 {visits} 回)"
     );
     // 塞ぎの penalty (2048 ステップ) を丸ごと払うわけではない — 帯の縁を
     // かすめる経路が残るので、その差額ぶんだけ上がる。
@@ -1541,8 +2010,7 @@ fn repair_tile_is_not_allocated_when_the_sweep_is_off() {
 
     // 掃きを呼んでも何もせず、印だけ落として返ること (呼び出し側が空回りしない)。
     core.dirty = true;
-    let mut cur = SweepCursor::default();
-    assert_eq!(core.sweep_global(&mut cur, usize::MAX), (0, true));
+    assert_eq!(core.sweep_global(usize::MAX), (0, true));
     assert!(!core.is_dirty());
 }
 
@@ -1586,6 +2054,48 @@ fn the_next_waypoint_is_adopted_without_solving_again() {
     assert_eq!(s2.iters, 0, "solve は先読みワーカーが済ませているはず");
     assert!(s2.solved_now, "場が入れ替わったのはキャッシュヒットではない");
     assert!(core.is_cached_goal(wps[1]));
+}
+
+#[test]
+fn a_ready_dense_prefetch_is_adopted_even_when_cancelled() {
+    let previous = pose(0.5, 0.5, 0.0);
+    let goal = pose(1.0, 1.0, 0.0);
+    let pf = Prefetcher::spawn(build(32), cfg());
+    pf.set_waypoints(vec![previous, goal]);
+    let mut core = PlannerCore::new(build(32), cfg()).with_prefetch(pf.clone());
+    core.prepare_goal(previous, &AtomicBool::new(false)).expect("prepare previous goal");
+    pf.wait_until_ready();
+
+    let stats = core.prepare_goal(goal, &AtomicBool::new(true)).expect("adopt the ready field");
+
+    assert!(stats.adopted && core.is_cached_goal(goal));
+}
+
+#[test]
+fn compact_prefetch_hands_off_a_reachable_field_before_convergence() {
+    let previous = pose(4.0, 4.0, 0.0);
+    let goal = pose(1.0, 1.0, 0.0);
+    let cancel = AtomicBool::new(false);
+    let mut full = PlannerCore::new(build(128), cfg_compact());
+    full.plan(previous, goal, &cancel).expect("full plan");
+
+    let mut core = PlannerCore::new(build(128), cfg_early_compact());
+    core.prepare_goal(previous, &cancel).expect("solve the previous waypoint");
+    let pf = Prefetcher::spawn(build(128), cfg_compact());
+    pf.set_waypoints(vec![previous, goal]);
+    let mut core = core.with_prefetch(pf);
+    core.request_next(previous);
+
+    let (path, stats) = core.plan(previous, goal, &cancel).expect("adopt and plan");
+
+    assert!(stats.adopted && stats.partial, "expected a partial prefetch, got {stats:?}");
+    assert!(path.len() > 2);
+    let far = pose(6.0, 6.0, 0.0);
+    assert_eq!(compact_value_at(&core, far), MAX_COST);
+    assert!(compact_value_at(&full, far) < MAX_COST);
+    finish_in_background(&mut core, 100_000);
+    assert!(!core.is_partial());
+    assert_eq!(compact_values(&core), compact_values(&full));
 }
 
 /// 受け取った場が「自分で解いた場」と同じに扱われること。とくに compact の
@@ -1725,6 +2235,438 @@ fn the_core_and_the_prefetcher_cross_threads() {
     send_sync::<Prefetcher>();
 }
 
+// manager の checkout / compute / commit を、順序を固定して交差させる。
+fn managed_field(compact: bool) -> PlannerCore {
+    managed_field_scaled(compact, 1)
+}
+
+fn managed_field_scaled(compact: bool, scale: i32) -> PlannerCore {
+    let mut b = build(32 * scale);
+    b.grid.resolution = 0.1 / scale as f64;
+    b.grid = vi_lib::bridge::downsample_occupancy(&b.grid, scale);
+    b.theta_cell_num = 8;
+    // このフィクスチャではゴール圏の外まで値が伝播する必要がある。
+    b.goal_margin_radius = 0.35;
+    b.actions = vec![
+        Action::new("forward", 0.2, 0.0, 0),
+        Action::new("back", -0.1, 0.0, 1),
+        Action::new("left", 0.0, 45.0, 2),
+        Action::new("right", 0.0, -45.0, 3),
+    ];
+    b.local_xy_range = 0.3;
+    b.local_shape.range_m = 0.3;
+    b.repair_interior_cells = 4;
+    let config = if compact { cfg_compact() } else { cfg() };
+    let mut core = PlannerCore::new(b, config);
+    core.prepare_goal(pose(2.8, 1.6, 0.0), &AtomicBool::new(false)).expect("solve");
+    core.set_window(pose(1.6, 1.6, 0.0));
+    core.observe_scan(
+        &LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.2] },
+        pose(1.6, 1.6, 0.0),
+    );
+    core.refine_passes(4);
+    assert!(core.is_dirty(), "the scan must create propagation work");
+    core
+}
+
+fn managed_values(core: &PlannerCore) -> Vec<u64> {
+    match &core.cached.as_ref().expect("field").field {
+        Field::Dense(_) => dense_values(core),
+        Field::Compact(_) => compact_values(core),
+    }
+}
+
+fn owned_values(core: &PlannerCore) -> Vec<u64> {
+    let vi = core.local().expect("local window");
+    vi.base.states.iter()
+        .filter(|s| vi.in_local_area(s.ix, s.iy))
+        .map(|s| s.total_cost)
+        .collect()
+}
+
+#[test]
+fn global_jobs_leave_the_core_available_for_local_control() {
+    use std::sync::mpsc;
+    for compact in [false, true] {
+        let core = Arc::new(Mutex::new(managed_field(compact)));
+        let mut job = lock(&core).prepare_global_job(128).expect("global work");
+        let (started, ready) = mpsc::sync_channel(1);
+        let (resume, gate) = mpsc::sync_channel(1);
+        let (finished, result) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            started.send(()).expect("announce job");
+            gate.recv().expect("release worker");
+            job.run();
+            finished.send(job).expect("return job");
+        });
+        ready.recv_timeout(Duration::from_secs(10)).expect("worker started");
+        let decision = try_lock(&core).map(|mut c| {
+            c.set_window(pose(1.6, 1.6, 0.0));
+            c.refine_passes(4);
+            c.decide(pose(1.6, 1.6, 0.0))
+        });
+        // 判定前に解放し、失敗時にも worker が待ち続けないようにする。
+        resume.send(()).expect("resume");
+        let job = result.recv_timeout(Duration::from_secs(10)).expect("worker finished");
+        worker.join().expect("worker");
+        assert!(decision.is_some(), "global computation must not own the core lock");
+        lock(&core).commit_global_job(job);
+    }
+}
+
+#[test]
+fn obsolete_global_jobs_cannot_modify_a_replacement_goal() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut job = core.prepare_global_job(128).expect("global work");
+        let cancel = AtomicBool::new(false);
+        core.prepare_goal(pose(0.4, 1.6, 0.0), &cancel).expect("replacement");
+        // 座標が元に戻っても、以前の場に対する結果を使ってはいけない。
+        core.prepare_goal(pose(2.8, 1.6, 0.0), &cancel).expect("new field at old goal");
+        let expected = managed_values(&core);
+        job.run();
+        core.commit_global_job(job);
+        assert_eq!(managed_values(&core), expected, "old goal epoch was committed");
+        assert!(!core.is_dirty(), "obsolete work must not dirty the new field");
+    }
+}
+
+#[test]
+fn a_new_local_owner_is_protected_from_an_outstanding_global_job() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut changed_job = false;
+        for _ in 0..64 {
+            let mut job = core.prepare_global_job(usize::MAX).expect("global work");
+            let old_owner = core.claim_local();
+            let owner = core.claim_local();
+            core.release_local(old_owner);
+            // 窓を広げて、取り出し済みの仕事を狭域へ移す。値は変更しないので、
+            // 入力競合チェックではなく担当の保護が効いていることを確かめる。
+            core.local_mut().expect("window").set_local_xy_range(10.0);
+            core.set_window(pose(1.6, 1.6, 0.0));
+            let expected = owned_values(&core);
+            job.run();
+            let (delta, _) = core.commit_global_job(job);
+            assert_eq!(owned_values(&core), expected, "global result overwrote the new owner");
+            core.release_local(owner);
+            if delta > 0 {
+                changed_job = true;
+                break;
+            }
+        }
+        assert!(changed_job, "exercise a job that would change its assigned cells");
+        finish_in_background(&mut core, 100_000);
+        assert!(!core.is_dirty(), "released local work must return to global scheduling");
+    }
+}
+
+#[test]
+fn invalidations_received_during_global_work_are_not_lost() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut expected = managed_field(compact);
+        let mut job = core.prepare_global_job(128).expect("global work");
+        for c in [&mut core, &mut expected] {
+            c.set_window(pose(1.2, 1.6, 0.0));
+            c.observe_scan(
+                &LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.2] },
+                pose(1.2, 1.6, 0.0),
+            );
+            c.refine_passes(4);
+        }
+        job.run();
+        core.commit_global_job(job);
+        finish_in_background(&mut core, 100_000);
+        finish_in_background(&mut expected, 100_000);
+        assert_eq!(
+            managed_values(&core), managed_values(&expected),
+            "an invalidation arriving after checkout was dropped",
+        );
+    }
+}
+
+#[test]
+fn local_and_global_owners_settle_to_the_shared_field() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut expected = managed_field(compact);
+        finish_in_background(&mut expected, 100_000);
+        let owner = core.claim_local();
+        for _ in 0..100_000 {
+            core.set_window(pose(1.6, 1.6, 0.0));
+            core.refine_passes(4);
+            if let Some(mut job) = core.prepare_global_job(128) {
+                assert!(core.is_dirty(), "a dispatched job is still outstanding work");
+                job.run();
+                core.commit_global_job(job);
+            }
+            if !core.is_dirty() {
+                break;
+            }
+        }
+        assert!(!core.is_dirty(), "local-owned work prevented convergence");
+        assert_eq!(managed_values(&core), managed_values(&expected));
+        core.release_local(owner);
+    }
+}
+
+#[test]
+fn parallel_local_jobs_settle_to_the_shared_field() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut expected = managed_field(compact);
+        finish_in_background(&mut expected, 100_000);
+        core.claim_local();
+        for _ in 0..100_000 {
+            let mut local = core.prepare_local_job().expect("local pass");
+            local.run_parallel(4).expect("parallel pass");
+            assert!(core.commit_local_job(local).is_some());
+            if let Some(mut global) = core.prepare_global_job(128) {
+                global.run();
+                core.commit_global_job(global);
+            }
+            if !core.is_dirty() {
+                break;
+            }
+        }
+        assert!(!core.is_dirty(), "parallel passes did not converge");
+        assert_eq!(managed_values(&core), managed_values(&expected));
+    }
+}
+
+#[test]
+fn local_jobs_leave_the_core_available_for_global_work_and_scan_updates() {
+    use std::sync::mpsc;
+    for compact in [false, true] {
+        let mut c = managed_field(compact);
+        c.claim_local();
+        let core = Arc::new(Mutex::new(c));
+        let mut local = lock(&core).prepare_local_job().expect("local work");
+        let (resume, gate) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            gate.recv_timeout(Duration::from_secs(10)).expect("release local worker");
+            local.run_parallel(4).expect("parallel local pass");
+            local
+        });
+        let global = try_lock(&core).map(|mut c| {
+            c.set_window(pose(1.6, 1.6, 0.0));
+            c.prepare_global_job(128)
+        });
+        resume.send(()).expect("resume");
+        let local = worker.join().expect("local worker");
+        let mut global = global.expect("local job must not hold the core lock").expect("global work");
+        global.run();
+        let mut c = lock(&core);
+        c.commit_global_job(global);
+        assert!(c.commit_local_job(local).is_some());
+    }
+}
+
+#[test]
+fn local_jobs_reject_goal_window_scan_and_owner_changes() {
+    for compact in [false, true] {
+        for change in 0..4 {
+            let mut core = managed_field(compact);
+            let owner = core.claim_local();
+            let mut job = core.prepare_local_job().expect("local work");
+            assert!(core.prepare_local_job().is_none(), "only one checkout per owner");
+            let mut successor = None;
+            match change {
+                0 => {
+                    let cancel = AtomicBool::new(false);
+                    core.prepare_goal(pose(0.4, 1.6, 0.0), &cancel).expect("new goal");
+                    core.prepare_goal(pose(2.8, 1.6, 0.0), &cancel).expect("goal ABA");
+                }
+                1 => {
+                    core.set_window(pose(0.4, 0.4, 0.0));
+                    core.set_window(pose(1.6, 1.6, 0.0));
+                }
+                2 => core.observe_scan(
+                    &LaserScan { angle_min: 1.57, angle_increment: 0.0, ranges: vec![0.2] },
+                    pose(1.6, 1.6, 0.0),
+                ),
+                _ => {
+                    core.claim_local();
+                    core.release_local(owner);
+                    successor = Some(core.prepare_local_job().expect("successor owns the window"));
+                }
+            }
+            let values = managed_values(&core);
+            let inputs = core.local_inputs();
+            job.run_parallel(4).expect("parallel local pass");
+            assert_eq!(core.commit_local_job(job), None, "change {change}, compact {compact}");
+            assert_eq!(managed_values(&core), values);
+            assert_eq!(core.local_inputs(), inputs);
+            if let Some(mut next) = successor {
+                assert!(core.prepare_local_job().is_none(), "stale commit cannot clear successor");
+                next.run();
+                assert!(core.commit_local_job(next).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_window_and_scan_inputs_do_not_starve_local_jobs() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        core.claim_local();
+        let scan = LaserScan { angle_min: 0.0, angle_increment: 0.0, ranges: vec![0.2] };
+        for _ in 0..4 {
+            let mut job = core.prepare_local_job().expect("local work");
+            let before = core.local_inputs();
+            core.set_window(pose(1.6, 1.6, 0.0));
+            core.observe_scan(&scan, pose(1.6, 1.6, 0.0));
+            assert_eq!(core.local_inputs(), before, "identical scan fixture");
+            job.run();
+            assert!(core.commit_local_job(job).is_some(), "unchanged inputs must commit");
+        }
+    }
+}
+
+#[test]
+fn local_jobs_preserve_shaped_masks_and_match_synchronous_refinement() {
+    for compact in [false, true] {
+        for shape in [LocalShape::Square, LocalShape::Circle, LocalShape::Ellipse, LocalShape::Capsule] {
+            let mut core = managed_field(compact);
+            let mut expected = managed_field(compact);
+            for c in [&mut core, &mut expected] {
+                c.local_mut().expect("local").set_local_shape(LocalShapeConfig {
+                    shape, range_m: 0.3, lat_m: 0.2, ..Default::default()
+                });
+                c.set_window(pose(1.6, 1.6, 0.7));
+            }
+            core.claim_local();
+            let mut job = core.prepare_local_job().expect("local work");
+            job.run();
+            assert!(core.commit_local_job(job).is_some());
+            expected.refine_passes(1);
+            assert_eq!(managed_values(&core), managed_values(&expected), "{shape:?}");
+        }
+    }
+}
+
+#[test]
+fn released_local_jobs_return_unfinished_cells_to_global_work() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut expected = managed_field(compact);
+        finish_in_background(&mut expected, 100_000);
+        let owner = core.claim_local();
+        let mut job = core.prepare_local_job().expect("local work");
+        core.release_local(owner);
+        assert!(core.prepare_local_job().is_none());
+        job.run();
+        assert_eq!(core.commit_local_job(job), None);
+        finish_in_background(&mut core, 100_000);
+        assert_eq!(managed_values(&core), managed_values(&expected));
+    }
+}
+
+#[test]
+fn changed_boundary_accepts_local_progress_without_certifying_old_inputs() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        finish_in_background(&mut core, 100_000);
+        core.claim_local();
+        let mut pass = core.prepare_local_job().expect("local work");
+        pass.run();
+        assert_eq!(core.commit_local_job(pass), Some(0));
+        assert!(core.restart_global_check());
+        // Damage an unowned column. The global worker will repair it while a
+        // zero-delta local pass is outstanding; any global change revokes its
+        // boundary certificate, even when that change is outside the halo.
+        match &mut core.cached.as_mut().expect("field").field {
+            Field::Dense(vi) => {
+                for t in 0..vi.base.cell_num_t {
+                    let i = vi.base.to_index(2, 2, t) as usize;
+                    vi.base.states[i].total_cost = MAX_COST;
+                    vi.base.states[i].optimal_action = None;
+                }
+            }
+            Field::Compact(f) => {
+                let nt = f.cell_num.2 as usize;
+                f.sink.write_column(f.orig(2, 2, 0), &vec![MAX_COST; nt], &vec![-1; nt]);
+            }
+        }
+        let mut local = core.prepare_local_job().expect("local work");
+        local.run();
+        let before = managed_values(&core);
+        let mut exercised = false;
+        for _ in 0..1000 {
+            let Some(mut global) = core.prepare_global_job(128) else { break };
+            global.run();
+            core.commit_global_job(global);
+            if managed_values(&core) != before {
+                exercised = true;
+                break;
+            }
+        }
+        assert!(exercised, "exercise a changed global boundary");
+        assert_eq!(core.commit_local_job(local), Some(0), "accept the completed local pass");
+        assert!(!core.global.certified, "old boundary cannot certify the current field");
+        assert!(core.is_dirty());
+    }
+}
+
+#[test]
+fn global_rechecks_do_not_wait_for_local_convergence() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        finish_in_background(&mut core, 100_000);
+        core.claim_local();
+        let mut local = core.prepare_local_job().expect("local work");
+        assert!(core.is_dirty(), "local certification is pending");
+        assert!(core.restart_global_check(), "global must recheck independently");
+        let mut global = core.prepare_global_job(128).expect("global work");
+        global.run();
+        core.commit_global_job(global);
+        local.run();
+        assert!(core.commit_local_job(local).is_some());
+    }
+}
+
+#[test]
+fn independent_jobs_converge_and_repeat_full_field_checks() {
+    for compact in [false, true] {
+        let mut core = managed_field(compact);
+        let mut expected = managed_field(compact);
+        finish_in_background(&mut expected, 100_000);
+        let owner = core.claim_local();
+        for _ in 0..100_000 {
+            let mut local = core.prepare_local_job().expect("local work");
+            let global = core.prepare_global_job(128);
+            local.run();
+            if let Some(mut global) = global {
+                global.run();
+                core.commit_global_job(global);
+            }
+            assert!(core.commit_local_job(local).is_some());
+            if !core.is_dirty() {
+                break;
+            }
+        }
+        assert!(!core.is_dirty(), "independent workers must converge");
+        assert_eq!(managed_values(&core), managed_values(&expected));
+        let mut local = core.prepare_local_job().expect("converged window is still checked");
+        local.run();
+        assert_eq!(core.commit_local_job(local), Some(0));
+        core.release_local(owner);
+        for _ in 0..2 {
+            assert!(core.restart_global_check());
+            assert!(!core.restart_global_check(), "do not reset an active round");
+            finish_in_background(&mut core, 100_000);
+            assert_eq!(managed_values(&core), managed_values(&expected));
+        }
+    }
+    let mut core = PlannerCore::new(build(32), cfg());
+    core.claim_local();
+    assert!(core.prepare_local_job().is_none());
+    assert!(core.prepare_global_job(128).is_none());
+    assert!(!core.restart_global_check());
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // 走り出しの短縮 (core::PlanConfig::early_start)
 //
@@ -1742,12 +2684,11 @@ fn cfg_early() -> PlanConfig {
 /// 掃きスレッド (main.rs) の代わりに、`done` か上限まで背景の解き切りを回す。
 /// 呼び出し規約は本物と同じ (`sweep_global` を繰り返し、`is_dirty` で止める)。
 fn finish_in_background(core: &mut PlannerCore, max_calls: usize) {
-    let mut cur = SweepCursor::default();
     for _ in 0..max_calls {
         if !core.is_dirty() {
             return;
         }
-        core.sweep_global(&mut cur, 5_000);
+        core.sweep_global(5_000);
     }
     panic!("the background solve did not converge in {max_calls} calls");
 }

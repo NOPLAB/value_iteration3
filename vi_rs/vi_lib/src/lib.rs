@@ -13,17 +13,16 @@ pub mod action;
 
 pub use action::Action;
 
-// 本家 SweepWorkerStatus は本家ソルバ機構ごと solvers::original へ移動した。
-pub use solvers::original::SweepWorkerStatus;
 pub mod state;
+pub mod static_costmap;
 
 pub use state::State;
 pub mod value_iterator;
 
-pub use value_iterator::{GridLayers, ValueIterator};
+pub use value_iterator::{GridLayers, SweepWorkerStatus, ValueIterator};
 pub mod local;
 
-pub use local::ValueIteratorLocal;
+pub use local::{LocalShape, LocalShapeConfig, ValueIteratorLocal};
 pub mod solvers;
 
 // 収束済み方策から経路 (世界座標の姿勢列) を生成するプランナ層。
@@ -46,6 +45,5 @@ pub use localize::{BeliefConfig, ExternalLocalizer, GridLocalizer, Localizer};
 
 pub mod belief;
 
-// 旧 vi_algorithm から取り込んだ word 並列 bitboard プリミティブ。solvers のフロンティアが
-// 使い、vi_bench の bitboard マイクロベンチが `vi_lib::bitboard` として参照する。
-pub mod bitboard;
+// 2D 活性セル集合の膨張器 (行スパン付き 2 パス分離膨張)。solvers と vi_planner が共有する。
+pub mod frontier;

@@ -43,10 +43,6 @@ impl Clone for Prefetcher {
 }
 
 struct Shared {
-    /// ゴールの一致判定 ([`goal_matches`])。走行中の核と同じ値を使うこと —
-    /// 違うと「先読みは持っているのに採用されない」が静かに起きる。
-    tol_xy: f64,
-    tol_deg: f64,
     /// 進行中の先読みを待つときの観測間隔 ([`PlanConfig::prefetch_poll_ms`])。
     /// 呼び出し側の cancel (プリエンプト) を見る刻みでもある。
     wait_tick: Duration,
@@ -62,11 +58,18 @@ struct State {
     want: Option<PoseView>,
     /// ワーカーがいま解いているゴール。
     solving: Option<PoseView>,
-    /// 解き終わって採用待ちの場。**数百 MB になり得る**ので、別のゴールを
+    /// 採用待ちの場。**数百 MB になり得る**ので、別のゴールを
     /// 注文するときは必ず捨てる。
     ready: Option<CachedGoal>,
     /// 進行中の solve を止める旗 (`solving` と対で立つ)。
     cancel: Option<Arc<AtomicBool>>,
+    /// 進行中の引き渡しだけに使う起点。旧ジョブが畳まれる間もゴールを区別する。
+    handoff: Option<Handoff>,
+}
+
+struct Handoff {
+    goal: PoseView,
+    from: PoseView,
 }
 
 /// 並びの中で「いまのゴール」がどこにいたか。
@@ -86,8 +89,6 @@ impl Prefetcher {
     /// compact なら `compact_sink_gen` を走行中の核と**共有**したもの。
     pub fn spawn(build: BuildParams, cfg: PlanConfig) -> Self {
         let shared = Arc::new(Shared {
-            tol_xy: cfg.goal_tolerance_xy,
-            tol_deg: cfg.goal_tolerance_deg,
             wait_tick: Duration::from_millis(cfg.prefetch_poll_ms.max(1)),
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
@@ -133,12 +134,23 @@ impl Prefetcher {
         st.want.or(st.solving)
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_until_ready(&self) {
+        let (st, _) = self
+            .0
+            .cv
+            .wait_timeout_while(lock(&self.0.state), Duration::from_secs(30), |st| {
+                st.ready.is_none() && (st.want.is_some() || st.solving.is_some())
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(st.ready.is_some(), "the prefetch worker did not deliver a field");
+    }
+
     /// `goal` の場を先読みから受け取る。
     ///
     /// - 用意できていれば場ごと返す (呼び出し側は solve を飛ばす)。
-    /// - **まだ解いている最中なら終わるまで待つ。** 待っても、その場で解き直す
-    ///   より遅くはならない (残り時間 ≤ 丸ごと 1 回) し、呼び出し側はどちらの
-    ///   道でも同じだけロックを握る。`cancel` はこの待ちにも効く。
+    /// - まだ解いている最中なら待つ。compact の早期走り出しでは、切り替え時の
+    ///   `from` から方策が繋がった時点で、確定済みの部分だけを受け取れる。
     /// - 別のゴールを解いていたら取り消して `None` を返す (呼び出し側が自分で
     ///   解く。そのまま走らせておくと、これから走り出すための solve と CPU を
     ///   奪い合う)。
@@ -163,34 +175,34 @@ impl Prefetcher {
     pub(super) fn adopt(
         &self,
         goal: PoseView,
-        goal_t_deg: i32,
+        from: Option<PoseView>,
         cancel: &AtomicBool,
     ) -> Option<CachedGoal> {
+        let key = (goal.x, goal.y, yaw_to_goal_theta_deg(goal.yaw_rad));
         let mut st = lock(&self.0.state);
         loop {
             if let Some(c) = st.ready.as_ref() {
-                if goal_matches(
-                    (c.goal_x, c.goal_y, c.goal_t_deg),
-                    (goal.x, goal.y, goal_t_deg),
-                    self.0.tol_xy,
-                    self.0.tol_deg,
-                ) {
+                if goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), key) {
+                    st.handoff = None;
                     return st.ready.take();
                 }
                 // 別ゴールの場。これから解く邪魔にしかならないので捨てる。
                 st.ready = None;
             }
-            let waiting_for_it = [st.solving, st.want]
-                .iter()
-                .flatten()
-                .any(|g| self.same_goal(*g, (goal.x, goal.y, goal_t_deg)));
+            let waiting_for_it =
+                [st.solving, st.want].iter().flatten().any(|g| self.same_goal(*g, key));
             if !waiting_for_it {
                 cancel_in_flight(&mut st);
                 return None;
             }
             if cancel.load(Ordering::Relaxed) {
+                if st.handoff.is_some() {
+                    // 部分解を検証する起点は、この待ち手にだけ有効。
+                    cancel_in_flight(&mut st);
+                }
                 return None;
             }
+            st.handoff = from.map(|from| Handoff { goal, from });
             st = self.0.cv.wait_timeout(st, self.0.wait_tick).map(|(g, _)| g).unwrap_or_else(|e| {
                 let (g, _) = e.into_inner();
                 g
@@ -212,19 +224,14 @@ impl Prefetcher {
     }
 
     fn same_goal(&self, a: PoseView, b: (f64, f64, i32)) -> bool {
-        goal_matches(
-            (a.x, a.y, yaw_to_goal_theta_deg(a.yaw_rad)),
-            b,
-            self.0.tol_xy,
-            self.0.tol_deg,
-        )
+        goal_matches((a.x, a.y, yaw_to_goal_theta_deg(a.yaw_rad)), b)
     }
 
     /// `next` を注文する。既に用意できている / 解いている点なら何もしない。
     fn request(&self, st: &mut State, next: PoseView) {
         let key = (next.x, next.y, yaw_to_goal_theta_deg(next.yaw_rad));
         let have = st.ready.as_ref().is_some_and(|c| {
-            goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), key, self.0.tol_xy, self.0.tol_deg)
+            goal_matches((c.goal_x, c.goal_y, c.goal_t_deg), key)
         });
         if have || [st.solving, st.want].iter().flatten().any(|g| self.same_goal(*g, key)) {
             return;
@@ -245,6 +252,7 @@ fn discard(st: &mut State) {
 /// 進行中の solve に止まれと伝える (`solving` はワーカーが自分で畳む)。
 fn cancel_in_flight(st: &mut State) {
     st.want = None;
+    st.handoff = None;
     if let Some(c) = st.cancel.take() {
         c.store(true, Ordering::SeqCst);
     }
@@ -273,23 +281,36 @@ fn worker(shared: Arc<Shared>, build: BuildParams, cfg: PlanConfig) {
         // 2. 解く。ここはロックの外 — 数十秒かかるので、握ったままだと
         //    `adopt` (走行中の核が呼ぶ) が丸ごとその時間ブロックされる。
         let t0 = Instant::now();
-        let solved = spare.prepare_goal(goal, &cancel);
+        let key = (goal.x, goal.y, yaw_to_goal_theta_deg(goal.yaw_rad));
+        let from = || {
+            lock(&shared.state).handoff.as_ref().and_then(|h| {
+                let p = h.goal;
+                goal_matches((p.x, p.y, yaw_to_goal_theta_deg(p.yaw_rad)), key).then_some(h.from)
+            })
+        };
+        let solved = spare.prepare_goal_from(goal, &from, &cancel, &mut |_| {});
         let dt = t0.elapsed().as_secs_f64();
 
-        // 3. 結果を置く。取り消されていた場合、予備の核のキャッシュは
-        //    `prepare_goal` が先に空にしているので拾うものは無い。
+        // 3. 結果を置く。起点の待ち手が取り消した部分解は渡さない。
         let mut st = lock(&shared.state);
         st.solving = None;
         st.cancel = None;
+        if solved.as_ref().is_ok_and(|s| s.partial) && cancel.load(Ordering::Relaxed) {
+            spare.cached = None;
+            shared.cv.notify_all();
+            continue;
+        }
         match solved {
-            Ok(_) => {
+            Ok(stats) => {
                 st.ready = spare.cached.take();
                 // 追従の tick が遅れていないかを後から突き合わせられるよう、
                 // かかった時間は必ず出す (先読みは try_lock を邪魔しないので、
                 // CPU を取られた症状は「制御周期がずれる」としてしか現れない)。
                 eprintln!(
-                    "vi_planner: prefetched the value function for ({:.2}, {:.2}) in {dt:.2}s",
-                    goal.x, goal.y
+                    "vi_planner: prefetched the value function for ({:.2}, {:.2}) in {dt:.2}s{}",
+                    goal.x,
+                    goal.y,
+                    if stats.partial { " (partial)" } else { "" }
                 );
             }
             Err(PlanError::Cancelled) => {}

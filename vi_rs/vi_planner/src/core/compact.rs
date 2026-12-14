@@ -15,20 +15,20 @@
 //!
 //! # sink が共有場になる (書き戻し + penalty 表)
 //!
-//! パッチだけで回すと、狭域の成果はパッチの外へ出られない。sink は全域ぶんの配列
-//! なので、**狭域が動かした窓を毎 tick sink へ書き戻す** ([`PlannerCore::commit_window`])
+//! パッチだけで回すと、狭域の成果はパッチの外へ出られない。sink には通行可能な
+//! 全セルの書き込み先があり、**狭域が動かした窓を毎 tick sink へ書き戻す** ([`PlannerCore::commit_window`])
 //! と、密経路の `states` と同じ意味で共有場になる。
 //!
 //! ただし sink は `(value, action)` の 12 B/state しか持たない。値を書き戻しても
 //! **その値を正当化する `local_penalty` がどこにも残らない**ので、次にその区画を
 //! 起こし直すと penalty 0 で価値反復が回り、上げた値が静かに元へ戻る。そこで
-//! 観測した penalty だけを別に覚える ([`PenaltyOverlay`], 1 B/セル)。密経路の
+//! 観測した penalty だけを別に覚える ([`PenaltyOverlay`], 8 B/セル)。密経路の
 //! `states.local_penalty` の代わりで、寿命も同じ (ゴールを解き直すと消える)。
 //!
 //! # 全域伝播はタイル修復で回す ([`Repair`])
 //!
-//! 密経路の [`PlannerCore::sweep_global`] は全域の `states` + `sweep_orders` を
-//! 要求するので compact では使えない。代わりに sink を**タイル単位**で起こして掃く。
+//! 密経路の [`PlannerCore::sweep_global`] は全域の `states` を要求するので compact
+//! では使えない。代わりに sink を**タイル単位**で起こして掃く。
 //! 1 タイル = 更新する interior (既定 16 セル角) + 遷移が届く距離 `reach` の halo。
 //! halo を凍結境界にして interior だけを掃き、変わった列を sink へ返し、変化の
 //! 外接矩形から `reach` セル以内のタイルを待ち行列へ入れ直す。キューが空になったら
@@ -51,7 +51,8 @@ use vi_lib::params::{MAX_COST, PROB_BASE};
 use vi_lib::planner::CompactPolicy;
 use vi_lib::planner::PolicyView;
 use vi_lib::solvers::frontier2d_sparse_compact::{
-    default_threads, solve_compact_mapped_observed, CompactSink, MmapSink, RamSink,
+    default_threads, solve_compact_mapped_observed, CompactOutputLayout, CompactSink, MmapSink,
+    RamSink,
 };
 use vi_lib::state::State;
 use vi_lib::value_iterator::ValueIterator;
@@ -142,12 +143,7 @@ impl Patch {
         hydrate_states(&mut self.vi.base, f, build, overlay, p0);
     }
 
-    /// パッチが占めているグローバルセル範囲 `(x0, x1, y0, y1)`。未ハイドレートなら None。
-    fn footprint(&self) -> Option<(i32, i32, i32, i32)> {
-        let (p0x, p0y) = self.at?;
-        let side = 2 * self.half;
-        Some((p0x, p0x + side, p0y, p0y + side))
-    }
+
 }
 
 /// compact 経路で観測した `local_penalty` の全域表 (密経路では作らない)。
@@ -157,21 +153,18 @@ impl Patch {
 /// たびに [`Patch::hydrate`] が窓の外の分もここから復元する。無いと、置き直した
 /// 直後の価値反復が penalty 0 で回って上げた値を戻してしまう。
 ///
-/// **1 セル 1 バイトで正確に持てる。** `set_local_cost` が書くのは
-/// `2048 << PROB_BASE_BIT` (= 2^29) か、それを 2 で割り続けた値だけなので常に
-/// 2 の冪で、指数だけ持てば足りる。しかも θ 方向に一様 (同じ (ix,iy) の全 θ へ
-/// 同じ値を書く) なので 2D でよい。この 2 つは `vi_lib::local` の
-/// `set_local_cost` の実装そのもので、崩れたらこの表は近似に落ちる。
+/// Exact fixed-point values support arbitrary integer scan strengths, quality
+/// attenuation, and beam halving. Penalties are theta-uniform, so 8 B/cell in
+/// two dimensions suffices; no full-map dense states are needed.
 pub(super) struct PenaltyOverlay {
-    /// 指数 + 1。0 = penalty 無し、`e` = 値 `1 << (e - 1)`。
-    exp: Vec<u8>,
+    values: Vec<u64>,
     nx: i32,
     ny: i32,
 }
 
 impl PenaltyOverlay {
     pub(super) fn new(nx: i32, ny: i32) -> Self {
-        Self { exp: vec![0u8; nx as usize * ny as usize], nx, ny }
+        Self { values: vec![0; nx as usize * ny as usize], nx, ny }
     }
 
     fn idx(&self, ix: i32, iy: i32) -> Option<usize> {
@@ -180,29 +173,27 @@ impl PenaltyOverlay {
     }
 
     pub(super) fn get(&self, ix: i32, iy: i32) -> u64 {
-        match self.idx(ix, iy).map(|i| self.exp[i]) {
-            Some(0) | None => 0,
-            Some(e) => 1u64 << (e - 1),
-        }
+        self.idx(ix, iy).map_or(0, |i| self.values[i])
     }
 
-    /// 2 の冪でない値が来たら**切り下げ**て記録する (上の理由で実際には来ない)。
+    /// Preserve the complete value, including non-power-of-two decay.
     pub(super) fn set(&mut self, ix: i32, iy: i32, v: u64) {
         let Some(i) = self.idx(ix, iy) else { return };
-        self.exp[i] = if v == 0 { 0 } else { (64 - v.leading_zeros()) as u8 };
+        self.values[i] = v;
     }
 
     pub(super) fn clear(&mut self) {
-        self.exp.fill(0);
+        self.values.fill(0);
     }
 }
 
 /// compact 経路の全域伝播 (タイル修復) の作業場。密経路では作らない。
 ///
-/// 密経路の `sweep_global` は全域の `states` を Gauss–Seidel で掃くが、compact に
-/// あるのは 12 B/state の sink だけなので、地図をタイルに切って 1 枚ずつ起こしては
-/// 掃いて書き戻す。**ブロック Gauss–Seidel** なので、キューが空になったときの場は
-/// 全域掃きと同じ不動点になる (更新式は `value_iteration_at` そのまま)。
+/// 密経路の `sweep_global` は `states` の上で能動集合を回すが、compact にあるのは
+/// 12 B/state の sink だけなので、地図をタイルに切って 1 枚ずつ起こしては掃いて
+/// 書き戻す。**ブロック Gauss–Seidel** なので、キューが空になったときの場は密の
+/// 伝播と同じ不動点になる (更新式は `value_iteration_at` そのまま)。粒度が
+/// 「セル」ではなく「タイル」なだけで、能動集合であることは密と同じ。
 ///
 /// タイル = 更新する interior (`interior` セル角) + 凍結する halo (`halo` = 遷移が
 /// 届く距離 `reach`)。halo があるので interior のセルの遷移先はすべてタイル内に
@@ -222,7 +213,7 @@ pub(super) struct Repair {
     pub(super) tnx: i32,
     pub(super) tny: i32,
     /// タイルが待ち行列に入っているか (二重投入よけ)。
-    queued: Vec<bool>,
+    pub(super) queued: Vec<bool>,
     pub(super) queue: VecDeque<u32>,
     /// いまの伝播で消費したタイル訪問数 (キューが空になるとリセット)。
     pub(super) visits: usize,
@@ -230,14 +221,11 @@ pub(super) struct Repair {
     /// 実際どれだけ働いたかを呼び出し側がログに出すためだけの値 — compact 側の
     /// 「1 掃き」は地図の大きさでは決まらないので、経過時間だけでは読めない。
     pub(super) last_visits: usize,
-    /// 訪問数の上限。超えたら諦めてキューを捨てる (暴走ガード。ここに掛かるのは
-    /// 想定外なので、掛かったら握り潰さずログに出す)。
-    visit_cap: usize,
 }
 
 impl Repair {
     /// タイル番号 → interior のグローバルセル範囲 `(x0, x1, y0, y1)` (両端含む)。
-    fn interior_of(&self, t: u32, gnx: i32, gny: i32) -> (i32, i32, i32, i32) {
+    pub(super) fn interior_of(&self, t: u32, gnx: i32, gny: i32) -> (i32, i32, i32, i32) {
         let (tx, ty) = ((t as i32) % self.tnx, (t as i32) / self.tnx);
         let x0 = tx * self.interior;
         let y0 = ty * self.interior;
@@ -247,7 +235,7 @@ impl Repair {
     /// グローバル矩形 `(x0, x1, y0, y1)` から `halo` セル以内にある interior を
     /// 持つタイルをすべて投入する。値が動いたセルの**上流**は必ずこの範囲にいる
     /// (上流はチェビシェフ距離 `reach` = `halo` 以内) ので、これで取りこぼさない。
-    fn enqueue_around(&mut self, (x0, x1, y0, y1): (i32, i32, i32, i32)) {
+    pub(super) fn enqueue_around(&mut self, (x0, x1, y0, y1): (i32, i32, i32, i32)) {
         let h = self.halo;
         let tx0 = ((x0 - h).max(0) / self.interior).min(self.tnx - 1);
         let tx1 = ((x1 + h).max(0) / self.interior).min(self.tnx - 1);
@@ -281,7 +269,7 @@ impl Repair {
     }
 
     /// 伝播 1 回ぶんの終わり。訪問数はログ用に写してから畳む。
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.last_visits = self.visits;
         self.visits = 0;
     }
@@ -313,9 +301,13 @@ pub(super) fn new_patch(build: &BuildParams) -> Result<Patch, PlanError> {
     if res <= 0.0 {
         return Err(PlanError::Patch(format!("planner grid resolution is {res}")));
     }
-    let win = (build.local_xy_range / res) as i32; // ValueIteratorLocal と同じ式
-                                               // 遷移の x/y 変位の上界。`cell_delta` はセル内オフセット (0..res) を足してから
-                                               // floor するので、正側は floor(|fw|/res)、負側は -floor(|fw|/res)-1 まで届く。
+    // ウィンドウの外接半径。**`set_local_shape` 後の `local_ixy_range` と同じ式**
+    // (下の不変条件検査がその値と `half` を突き合わせるので、別々に計算しては
+    // いけない — 楕円/カプセルの変形ぶんだけ食い違い、凍結境界がウィンドウの
+    // 内側に入る)。
+    let win = build.local_shape.bbox_cells(res);
+    // 遷移の x/y 変位の上界。`cell_delta` はセル内オフセット (0..res) を足してから
+    // floor するので、正側は floor(|fw|/res)、負側は -floor(|fw|/res)-1 まで届く。
     let max_fw = build.actions.iter().map(|a| a.delta_fw.abs()).fold(0.0f64, f64::max);
     let reach_bound = (max_fw / res).floor() as i32 + 1;
     let half = 2 * win + reach_bound + build.patch_slack_cells;
@@ -336,12 +328,12 @@ pub(super) fn new_patch(build: &BuildParams) -> Result<Patch, PlanError> {
     vi.set_map_with_occupancy_grid(
         &dummy,
         build.theta_cell_num,
-        build.safety_radius,
-        build.safety_radius_penalty,
+        build.map_penalty_radius,
+        build.map_penalty,
         build.goal_margin_radius,
         build.goal_margin_theta,
     );
-    vi.set_local_xy_range(build.local_xy_range);
+    vi.set_local_shape(build.local_shape);
 
     // 凍結境界の成立条件: ウィンドウ内のセルの遷移先がパッチに収まること。
     // 解析上界ではなく遷移表の実測で確かめる (1 セル足りないと、ある方位でだけ
@@ -354,6 +346,15 @@ pub(super) fn new_patch(build: &BuildParams) -> Result<Patch, PlanError> {
              (half = {half} cells) at {res:.3} m/cell; action_forward_m is too large"
         )));
     }
+    // パッチは窓の寸法の 2 乗で効く。0.05 m/cell の地図で local_xy_range を 2 m に
+    // したり ellipse/capsule で ratio_max を上げたりすると数百 MB に届くので、
+    // 黙って確保しない (`win + reach >= half` の門は half を win から作る以上
+    // 構造上鳴らない — 気付く手掛かりはこのログだけ)。
+    let mb = (side as f64).powi(2) * vi.base.cell_num_t as f64 * 56.0 / (1024.0 * 1024.0);
+    eprintln!(
+        "vi_planner: follow patch {side}x{side}x{} = {mb:.1} MB          (window {win} + transition reach {reach} cells at {res:.3} m/cell)",
+        vi.base.cell_num_t
+    );
     Ok(Patch { vi, half, reach, at: None })
 }
 
@@ -385,8 +386,8 @@ pub(super) fn new_repair(build: &BuildParams, reach: i32) -> Result<Repair, Plan
     vi.set_map_with_occupancy_grid(
         &dummy,
         build.theta_cell_num,
-        build.safety_radius,
-        build.safety_radius_penalty,
+        build.map_penalty_radius,
+        build.map_penalty,
         build.goal_margin_radius,
         build.goal_margin_theta,
     );
@@ -413,11 +414,6 @@ pub(super) fn new_repair(build: &BuildParams, reach: i32) -> Result<Repair, Plan
         queue: VecDeque::new(),
         visits: 0,
         last_visits: 0,
-        // 1 タイルあたり平均 64 訪問 (= 128 パス) まで。1 訪問が 2 パスなので、
-        // これは「密経路が全域 Δ=0 まで 128 掃き必要」に相当する。64x64 の通路
-        // 地図で密が 72 掃き・compact が 1 タイルあたり 36 訪問だったので、
-        // 3 倍以上の余裕がある。ここは収束の見積もりではなく暴走ガード。
-        visit_cap: tiles.saturating_mul(64).saturating_add(256),
     })
 }
 
@@ -427,7 +423,7 @@ pub(super) fn new_repair(build: &BuildParams, reach: i32) -> Result<Repair, Plan
 /// `overlay` からは観測済みの `local_penalty` を**矩形全体に**戻す。中だけでは
 /// 足りない: `action_cost` は遷移先の `local_penalty` を読むので、凍結境界側が 0 の
 /// ままだと縁の行動コストが sink の値と食い違う。
-fn hydrate_states(
+pub(super) fn hydrate_states(
     base: &mut ValueIterator,
     f: &CompactField,
     build: &BuildParams,
@@ -437,7 +433,7 @@ fn hydrate_states(
     let (gnx, gny, nt) = f.cell_num;
     let res = f.resolution;
     let (sx, sy) = (base.cell_num_x, base.cell_num_y);
-    let margin = (build.safety_radius / res).ceil() as i32;
+    let margin = (build.map_penalty_radius / res).ceil() as i32;
 
     base.map_origin_x = f.origin.0 + p0.0 as f64 * res;
     base.map_origin_y = f.origin.1 + p0.1 as f64 * res;
@@ -457,7 +453,7 @@ fn hydrate_states(
             // `State::from_occupancy` の margin ループは行跨ぎバグを持つので、
             // 切り出してから評価すると compact solve が見た値とズレる。
             let proto = if inside {
-                let pen = build.safety_radius_penalty;
+                let pen = build.map_penalty;
                 State::from_occupancy(gx, gy, 0, &build.grid, margin, pen, gnx)
             } else {
                 // 地図外。`from_occupancy` の非 free 早期リターンと同じ形。
@@ -469,12 +465,21 @@ fn hydrate_states(
                     iy: 0,
                     it: 0,
                     free: false,
+                    extended: false,
                     final_state: false,
                     optimal_action: None,
                 }
             };
             let orig0 = if inside { Some(f.orig(gx, gy, 0)) } else { None };
             let pen = overlay.map(|o| o.get(gx, gy)).unwrap_or(0);
+            let cell = (gy * gnx + gx) as usize;
+            let free = proto.free
+                && !build.static_costmap.as_ref().is_some_and(|layer| layer.no_entry(cell));
+            let static_penalty = proto.penalty + if free {
+                build.static_penalty(cell)
+            } else {
+                0
+            };
             for it in 0..nt {
                 let (v, a) = match orig0 {
                     Some(o) => f.sink.read(o + it as usize),
@@ -485,8 +490,9 @@ fn hydrate_states(
                 s.ix = px;
                 s.iy = py;
                 s.it = it;
-                s.free = proto.free;
-                s.penalty = proto.penalty;
+                s.free = free;
+                s.extended = proto.extended;
+                s.penalty = static_penalty;
                 s.local_penalty = pen;
                 s.total_cost = v;
                 s.optimal_action = if a >= 0 { Some(a as usize) } else { None };
@@ -550,35 +556,6 @@ fn commit_states(
     bbox
 }
 
-/// 局所座標の矩形 `[x0..=x1] x [y0..=y1]` を Gauss–Seidel で 1 パス掃き、Δ 合計を返す。
-/// 掃き向きは 4 通りから選ぶ (タイルは毎回起こし直すので `sweep_orders` のような
-/// 索引表は持たない — 掃き順は毎回この 2 つの bool で決める)。
-fn sweep_rect(
-    vi: &mut ValueIterator,
-    (x0, x1, y0, y1): (i32, i32, i32, i32),
-    nt: i32,
-    fwd_x: bool,
-    fwd_y: bool,
-) -> u64 {
-    let ys: Vec<i32> = if fwd_y { (y0..=y1).collect() } else { (y0..=y1).rev().collect() };
-    let xs: Vec<i32> = if fwd_x { (x0..=x1).collect() } else { (x0..=x1).rev().collect() };
-    let mut delta = 0u64;
-    for &iy in &ys {
-        for &ix in &xs {
-            for it in 0..nt {
-                let i = vi.to_index(ix, iy, it) as usize;
-                delta = delta.saturating_add(vi.value_iteration_at(i));
-            }
-        }
-    }
-    delta
-}
-
-/// 閉区間の矩形 `(x0, x1, y0, y1)` どうしが重なるか。
-fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
-    a.0 <= b.1 && b.0 <= a.1 && a.2 <= b.3 && b.2 <= a.3
-}
-
 /// compact 出力 sink を作る。`dir` 指定時はディスク mmap、無指定は RAM。
 ///
 /// `gen` があるときは `dir` 直下ではなく `dir/gen<N>` に置き、その場を捨てた
@@ -590,15 +567,18 @@ fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 ///
 /// 先読みを使わないときは `gen` が None で、置き場は従来どおり `dir` 直下。
 fn make_sink(
-    nstates: usize,
+    layout: CompactOutputLayout,
     dir: &SinkDir,
     gen: &SinkGen,
 ) -> Result<Box<dyn CompactSink + Send>, PlanError> {
-    let Some(dir) = dir else { return Ok(Box::new(RamSink::new(nstates))) };
-    let boxed = |s| Box::new(s) as Box<dyn CompactSink + Send>;
+    let nstates = layout.states();
+    let Some(dir) = dir.as_ref().filter(|_| nstates != 0) else {
+        return Ok(layout.pack(RamSink::new(nstates)));
+    };
+    let pack = |sink| layout.pack(sink);
     let Some(counter) = gen else {
         return MmapSink::new(dir, nstates)
-            .map(boxed)
+            .map(pack)
             .map_err(|e| PlanError::Sink(e.to_string()));
     };
     let n = counter.fetch_add(1, Ordering::Relaxed);
@@ -608,7 +588,7 @@ fn make_sink(
         remove_stale_generations(dir);
     }
     MmapSink::new_owned(&dir.join(format!("gen{n}")), nstates)
-        .map(boxed)
+        .map(pack)
         .map_err(|e| PlanError::Sink(e.to_string()))
 }
 
@@ -645,16 +625,16 @@ impl PlannerCore {
         &self,
         goal: &PoseView,
         goal_t_deg: i32,
-        from: Option<PoseView>,
+        from: &dyn Fn() -> Option<PoseView>,
         stats: &mut SolveStats,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&dyn PolicyView),
     ) -> Result<Field, PlanError> {
         let g = &self.build.grid;
         let nt = self.build.theta_cell_num;
-        let nstates = g.width as usize * g.height as usize * nt as usize;
+        let layout = CompactOutputLayout::new(g, self.build.static_costmap.as_deref(), nt as usize);
         let mut sink =
-            make_sink(nstates, &self.cfg.compact_sink_dir, &self.cfg.compact_sink_gen)?;
+            make_sink(layout, &self.cfg.compact_sink_dir, &self.cfg.compact_sink_gen)?;
         let nthreads =
             if self.cfg.vi_threads > 0 { self.cfg.vi_threads } else { default_threads() };
 
@@ -664,9 +644,10 @@ impl PlannerCore {
             self.build.actions.clone(),
             1,
             g,
+            self.build.static_costmap.as_deref(),
             nt,
-            self.build.safety_radius,
-            self.build.safety_radius_penalty,
+            self.build.map_penalty_radius,
+            self.build.map_penalty,
             self.build.goal_margin_radius,
             self.build.goal_margin_theta,
             goal.x,
@@ -686,6 +667,10 @@ impl PlannerCore {
         }
         if !s.converged && !s.stopped {
             return Err(PlanError::NotConverged);
+        }
+        // Unlike reachable (evaluated states), reachable_cols includes goal seeds.
+        if s.reachable_cols == 0 {
+            return Err(PlanError::NoGoalStates);
         }
         Ok(Field::Compact(Box::new(CompactField {
             sink,
@@ -728,7 +713,7 @@ impl PlannerCore {
     /// 「窓が動いた」以外に伝播の起点は無い。
     pub(super) fn commit_window(&mut self) {
         let patch = self.patch.as_ref();
-        let repair = self.repair.as_mut();
+        let mut repair = self.repair.as_mut();
         let Some(c) = self.cached.as_mut() else { return };
         let Field::Compact(f) = &mut c.field else { return };
         let Some(p) = patch else { return };
@@ -739,109 +724,19 @@ impl PlannerCore {
             p.vi.local_iy_min,
             p.vi.local_iy_max,
         );
-        let Some(bbox) = commit_states(f, &p.vi.base, p0, win) else { return };
-        if let Some(r) = repair {
-            r.enqueue_around(bbox);
-            self.dirty = true;
-        }
-    }
-
-    /// compact 経路の全域伝播: 待ち行列の先頭のタイルを 1 枚だけ修復する。
-    /// 戻り値は `(このタイルの Δ 合計, 待ち行列が空になったか)`。
-    ///
-    /// halo を凍結して interior だけを掃くブロック Gauss–Seidel。1 訪問では
-    /// 落ち着き切らないことがあるが、変化があれば自分のタイルも
-    /// [`Repair::enqueue_around`] で入り直すので、キューが空 = どのタイルも
-    /// 自分の halo に対して Δ=0 = 全域 Gauss–Seidel と同じ不動点になる。
-    ///
-    /// ## パッチの無効化
-    ///
-    /// 追従パッチは sink の写しを凍結して持っている。修復がその footprint を
-    /// 書き換えたら `at = None` にして次の tick で起こし直させる。しないと、
-    /// パッチが古い凍結値から計算した値を `commit_window` が書き戻し → タイルが
-    /// また直し → …… と互いを上書きし続けて**キューが空にならない** (値は
-    /// どちらも正しいので、症状は「掃きが終わらない」だけ)。`commit_window` は
-    /// 毎 tick 走っているので、起こし直しで失われるものは無い。
-    ///
-    /// 判定は footprint 全体との重なりで、狭域の窓の中まで含む (保守側)。**代償は
-    /// セル解像度で効く**: パッチの一辺は `2*(2*win + reach + 2) + 1` セルなので、
-    /// 0.25 m/cell なら 27 角 = 4.4 万状態でも、0.10 m/cell では 53 角 = 16.9 万状態
-    /// (13.4 MB) になり、起こし直しが 10 Hz の `set_window` の中で走る。波面が
-    /// ロボットの近くを通るあいだこれが続くので、細かい地図では tick の実測を
-    /// 見ること (窓の外だけに絞るのは、窓の中を patch と修復のどちらが持つかを
-    /// 決め直すことになるので、測ってからにする)。
-    pub(super) fn repair_one_tile(&mut self) -> (u64, bool) {
-        let build = &self.build;
-        let overlay = self.penalty.as_ref();
-        let Some(r) = self.repair.as_mut() else {
-            self.dirty = false; // global_sweep: false なので作っていない
-            return (0, true);
-        };
-        let Some(c) = self.cached.as_mut() else {
-            r.clear();
-            self.dirty = false;
-            return (0, true);
-        };
-        let Field::Compact(f) = &mut c.field else {
-            self.dirty = false;
-            return (0, true);
-        };
-        let Some(t) = r.queue.pop_front() else {
-            r.settle();
-            self.dirty = false;
-            // どのタイルも自分の halo に対して Δ=0 = 全域の不動点。早期走り出しで
-            // 未確定のまま走らせていた場は、ここで解き終わったことになる。
-            c.mark_complete();
-            return (0, true);
-        };
-        r.queued[t as usize] = false;
-        r.visits += 1;
-        if r.visits > r.visit_cap {
-            // ここに掛かるのは想定外 (ブロック GS は必ず止まる)。握り潰すと
-            // 「掃きが終わらない」としか見えないので、捨てたことを必ず出す。
-            eprintln!(
-                "vi_planner: tile repair gave up after {} visits with {} tiles still queued; \
-                 the global field may be stale until the next goal",
-                r.visits,
-                r.queue.len() + 1
-            );
-            r.clear();
-            self.dirty = false;
-            return (0, true);
-        }
-
-        let (gnx, gny, nt) = f.cell_num;
-        let (gx0, gx1, gy0, gy1) = r.interior_of(t, gnx, gny);
-        let p0 = (gx0 - r.halo, gy0 - r.halo);
-        hydrate_states(&mut r.vi, f, build, overlay, p0);
-
-        // interior のタイル局所座標。halo は読むだけ (凍結境界)。
-        let rect = (r.halo, r.halo + (gx1 - gx0), r.halo, r.halo + (gy1 - gy0));
-        // 掃き向きは訪問ごとに回して伝播方向を偏らせない (密経路が
-        // `sweep_orders` を順に使うのと同じ意図)。
-        let mut delta = sweep_rect(&mut r.vi, rect, nt, r.visits & 1 == 0, r.visits & 2 == 0);
-        if delta > 0 {
-            // 動いたタイルだけ 2 パス目を掃いてから返す。動かないタイル
-            // (= 伝播の波面の外) は 1 パスで抜ける — 仕事量が地図の大きさでは
-            // なく影響範囲に比例するのはここ。
-            let back = sweep_rect(&mut r.vi, rect, nt, r.visits & 1 != 0, r.visits & 2 != 0);
-            delta = delta.saturating_add(back);
-            if let Some(bbox) = commit_states(f, &r.vi, p0, rect) {
-                r.enqueue_around(bbox);
-                if let Some(p) = self.patch.as_mut() {
-                    if p.footprint().map(|fp| rects_overlap(fp, bbox)).unwrap_or(false) {
-                        p.at = None;
+        for y in win.2..=win.3 {
+            for x in win.0..=win.1 {
+                if !p.vi.in_local_area(x, y) {
+                    continue;
+                }
+                if let Some(bbox) = commit_states(f, &p.vi.base, p0, (x, x, y, y)) {
+                    if let Some(r) = repair.as_deref_mut() {
+                        r.enqueue_around(bbox);
+                        self.dirty = true;
                     }
                 }
             }
         }
-
-        let done = r.queue.is_empty();
-        if done {
-            r.settle();
-            self.dirty = false;
-            c.mark_complete(); // 上の pop_front 側と同じ「全域の不動点」判定
-        }
-        (delta, done)
     }
+
 }

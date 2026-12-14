@@ -1,19 +1,19 @@
-//! アクションサーバの配線 — `compute_path_to_pose` / `follow_path` は常に、
-//! `navigate_to_pose` / `follow_waypoints` と `/goal_pose` 購読は `standalone`
-//! のときだけ。
+//! 目標の受付。`compute_path_to_pose` は常に、`follow_path` は `follow` が有効なとき。
+//! `navigate_to_pose` / `follow_waypoints` は `standalone` のときだけ。
+//! `/goal_pose` の直接購読には `follow` と `subscribe_goal_pose` が必要。
 //!
 //! どのサーバも中身は同じ形をしている: プリエンプト ([`preempt`]) → 受理 →
 //! **専用スレッドで本体** (solve も追従も数秒〜数十秒ブロックするので、rclrs の
 //! futures エグゼキュータの上では回せない) → oneshot で結果を受けて終端。
 //!
-//! 追従を回す 3 つ (`follow_path` / `navigate_to_pose` / `follow_waypoints`) は
-//! **cancel の席を共有する** — 同じ 1 台を走らせるので、どれが来ても前のものは
+//! 追従を回すアクションと `/goal_pose` は **cancel の席を共有する**。
+//! 同じ 1 台を走らせるので、どれが来ても前のものは
 //! 止まらなければならない。広域 (`compute_path_to_pose`) の席だけ別 (再計画で
 //! 追従が死んではいけないし、追従中でも再計画は受け付ける)。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 
@@ -25,7 +25,7 @@ use vi_planner::core::{lock, PlanError, PlanStats, Prefetcher};
 use rclrs::*;
 
 use super::follow_loop::{
-    run_follow, run_goal, run_settle, FollowProgress, FollowTuning, Outcome, RetryTuning,
+    run_follow, run_goal, FollowProgress, FollowTuning, Outcome, RetryTuning,
 };
 use super::handles::Handles;
 use super::msg::{pose_view_from, poses_to_path, ros_grid_from, stop_cmd};
@@ -46,9 +46,7 @@ pub struct Wiring {
     pub prefetch: Option<Prefetcher>,
     /// follow_waypoints: 1 点失敗したら残りを諦めるか。
     pub stop_on_failure: bool,
-    /// 点と点の間の待ち (`run_settle` — 単に寝るのではなく場を更新する)。
-    pub pause: Duration,
-    /// ロールアウト固着時のヒント表示用 (safety_radius_penalty [秒/セル], safety_radius [m])。
+    /// ロールアウト固着時のヒント表示用 (map_penalty [秒/セル], map_penalty_radius [m])。
     pub hint: (i64, f64),
 }
 
@@ -135,14 +133,13 @@ pub fn plan_server(
                 let start = if goal_msg.use_start {
                     Some(pose_view_from(&goal_msg.start.pose))
                 } else {
-                    *lock(&h.latest_pose)
+                    h.latest_pose.get()
                 };
                 let executing = accepted.execute();
 
                 let Some(start) = start else {
                     eprintln!(
-                        "ERROR: vi_planner: no robot pose available (use_start=false and \
-                         nothing received on the pose topic yet)"
+                        "ERROR: vi_planner: no current robot pose available (use_start=false)"
                     );
                     return executing
                         .aborted_with(nav2_msgs::action::ComputePathToPose_Result::default());
@@ -162,14 +159,20 @@ pub fn plan_server(
                 std::thread::spawn(move || {
                     let mut core = lock(&h_t.core);
                     let mut last_viz: Option<Instant> = None;
-                    let result = core.plan_with_progress(start, goal, &my_cancel, &mut |vi| {
-                        let Some(v) = h_t.viz.as_ref() else { return };
-                        if !v.due(&mut last_viz) {
-                            return;
-                        }
-                        let g = vi_planner::core::value_grid_on(vi, v.threshold_steps);
-                        let _ = v.vf_pub.publish(ros_grid_from(&g, &frame_t, v.stamp()));
-                    });
+                    let result = core.plan_with_recovery_scan(
+                        start,
+                        goal,
+                        &my_cancel,
+                        &mut |vi| {
+                            let Some(v) = h_t.viz.as_ref() else { return };
+                            if !v.due(&mut last_viz) {
+                                return;
+                            }
+                            let g = vi_planner::core::value_grid_on(vi, v.threshold_steps);
+                            let _ = v.vf_pub.publish(ros_grid_from(&g, &frame_t, v.stamp()));
+                        },
+                        || lock(&h_t.scan_queue).latest_posed(),
+                    );
                     // solve が走った場合のみ完成形を配信し直す。
                     if let (Ok((_, stats)), Some(v)) = (&result, h_t.viz.as_ref()) {
                         if stats.solved_now {
@@ -210,7 +213,7 @@ pub fn plan_server(
                     Ok(Err(e)) => {
                         eprintln!("ERROR: vi_planner: {e}");
                         // ロールアウトの固着は「価値関数の局所的なゆらぎ >
-                        // 1 手の進捗」で起きる。safety_radius_penalty (秒/セル)
+                        // 1 手の進捗」で起きる。map_penalty (秒/セル)
                         // が 1 手のコスト 1 秒に対して大きすぎ、かつ経路の
                         // 大半がペナルティ域に入る地図で顕在化する。
                         if matches!(
@@ -219,8 +222,8 @@ pub fn plan_server(
                         ) {
                             eprintln!(
                                 "HINT: value function converged but the greedy rollout \
-                                 oscillated. Lower safety_radius_penalty (currently {}) or \
-                                 safety_radius (currently {}) — a penalty much larger than \
+                                 oscillated. Lower map_penalty (currently {}) or \
+                                 map_penalty_radius (currently {}) — a penalty much larger than \
                                  the 1s per-step cost makes the value landscape jitter more \
                                  than one step of progress.",
                                 params_hint.0, params_hint.1
@@ -272,6 +275,7 @@ pub fn nav_to_pose_server(
                 let feedback = executing.feedback_publisher();
                 let (done_tx, done_rx) = futures::channel::oneshot::channel::<Outcome>();
                 let cancel_t = Arc::clone(&my_cancel);
+                let h_cancel = Arc::clone(&h);
                 std::thread::spawn(move || {
                     let ctx = h.follow_ctx(tuning, true);
                     let retries = AtomicU64::new(0);
@@ -311,6 +315,7 @@ pub fn nav_to_pose_server(
                         my_cancel.store(true, Ordering::SeqCst);
                         let cancelling = executing.begin_cancelling();
                         let _ = rest.await;
+                        stop_cmd(&h_cancel.cmd_pub);
                         eprintln!("vi_planner: cancelled by client");
                         cancelling
                             .cancelled_with(nav2_msgs::action::NavigateToPose_Result::default())
@@ -321,12 +326,8 @@ pub fn nav_to_pose_server(
     )?)
 }
 
-/// `/goal_pose` 購読 (bt_navigator の goal_pose→NavigateToPose 変換の置き換え)。
-///
-/// RViz の「Nav2 Goal」も「2D Goal Pose」も PoseStamped をこのトピックへ出す
-/// だけで、アクションに変換するのは bt_navigator だった — standalone はそれも
-/// 置き換えているのでここで直接受ける。経路はアクションと同じ [`run_goal`]、
-/// 違いは feedback/result の宛先が無いことだけ (プリエンプトの席も同じ 1 つ)。
+/// `/goal_pose` から直接追従する。アクションと同じ [`run_goal`] と
+/// プリエンプト枠を使うが、feedback/result の宛先はない。
 pub fn goal_pose_sub(
     node: &Node,
     w: &Wiring,
@@ -370,7 +371,6 @@ pub fn follow_waypoints_server(
     let follow_cancel = Arc::clone(&w.follow_cancel);
     let prefetch = w.prefetch.clone();
     let stop_on_failure = w.stop_on_failure;
-    let pause = w.pause;
     let tuning = w.tuning;
     let retry = w.retry;
 
@@ -402,17 +402,23 @@ pub fn follow_waypoints_server(
 
                 let feedback = executing.feedback_publisher();
                 let (done_tx, done_rx) =
-                    futures::channel::oneshot::channel::<(TourOutcome, Vec<i32>)>();
+                    futures::channel::oneshot::channel::<(TourOutcome, Vec<usize>)>();
                 let cancel_t = Arc::clone(&my_cancel);
+                let h_cancel = Arc::clone(&h);
                 std::thread::spawn(move || {
                     let ctx = h.follow_ctx(tuning, true);
                     let retries = AtomicU64::new(0);
-                    let mut missed: Vec<i32> = Vec::new();
+                    let mut missed = Vec::new();
                     let mut outcome = TourOutcome::Done;
                     for (i, goal) in goals.iter().enumerate() {
-                        let mut fb = nav2_msgs::action::FollowWaypoints_Feedback::default();
-                        fb.current_waypoint = i as u32;
-                        let _ = feedback.publish(fb);
+                        let publish_current = || {
+                            let mut fb = nav2_msgs::action::FollowWaypoints_Feedback::default();
+                            fb.current_waypoint = i as u32;
+                            if feedback.publish(fb).is_err() {
+                                eprintln!("ERROR: vi_planner: waypoint feedback channel closed");
+                            }
+                        };
+                        publish_current();
                         eprintln!(
                             "vi_planner: waypoint {}/{} -> ({:.2}, {:.2})",
                             i + 1,
@@ -420,7 +426,11 @@ pub fn follow_waypoints_server(
                             goal.x,
                             goal.y
                         );
-                        match run_goal(&ctx, *goal, &cancel_t, retry, &retries, &|_| {}) {
+                        // A newly discovered client can miss the initial volatile sample.
+                        // Keep reporting the active waypoint on real control progress.
+                        match run_goal(&ctx, *goal, &cancel_t, retry, &retries, &|_| {
+                            publish_current();
+                        }) {
                             Outcome::Reached => {}
                             Outcome::Preempted => {
                                 outcome = TourOutcome::Aborted("vi_planner: tour preempted");
@@ -431,7 +441,7 @@ pub fn follow_waypoints_server(
                                     "ERROR: vi_planner: waypoint {} failed: {reason}",
                                     i + 1
                                 );
-                                missed.push(i as i32);
+                                missed.push(i);
                                 if stop_on_failure {
                                     outcome = TourOutcome::Aborted(
                                         "ERROR: vi_planner: tour stopped at the first \
@@ -440,12 +450,6 @@ pub fn follow_waypoints_server(
                                     break;
                                 }
                             }
-                        }
-                        // 次の点へ向かうまでの間 (`waypoint_pause_sec`)。単に
-                        // 待つのではなく場を更新し続ける (run_settle)。
-                        if !pause.is_zero() && !run_settle(&ctx, &cancel_t, pause) {
-                            outcome = TourOutcome::Aborted("vi_planner: tour preempted");
-                            break;
                         }
                     }
                     stop_cmd(ctx.cmd_pub);
@@ -456,7 +460,33 @@ pub fn follow_waypoints_server(
                 match executing.until_cancel_requested(&mut done_rx).await {
                     Ok(Ok((outcome, missed))) => {
                         let mut result = nav2_msgs::action::FollowWaypoints_Result::default();
-                        result.missed_waypoints = missed;
+                        result.missed_waypoints = missed
+                            .into_iter()
+                            .map(|i| {
+                                #[cfg(ros_distro = "jazzy")]
+                                {
+                                    nav2_msgs::msg::MissedWaypoint {
+                                        index: u32::try_from(i).unwrap_or(u32::MAX),
+                                        goal: executing.goal().poses[i].clone(),
+                                        error_code: nav2_msgs::action::FollowWaypoints_Result::UNKNOWN,
+                                    }
+                                }
+                                #[cfg(ros_distro = "lyrical")]
+                                {
+                                    nav2_msgs::msg::WaypointStatus {
+                                        waypoint_index: u32::try_from(i).unwrap_or(u32::MAX),
+                                        waypoint_pose: executing.goal().poses[i].clone(),
+                                        waypoint_status: nav2_msgs::msg::WaypointStatus::FAILED,
+                                        error_code: nav2_msgs::action::FollowWaypoints_Result::UNKNOWN,
+                                        error_msg: Default::default(),
+                                    }
+                                }
+                                #[cfg(not(any(ros_distro = "jazzy", ros_distro = "lyrical")))]
+                                {
+                                    i32::try_from(i).unwrap_or(i32::MAX)
+                                }
+                            })
+                            .collect();
                         match outcome {
                             TourOutcome::Done => {
                                 eprintln!(
@@ -477,6 +507,7 @@ pub fn follow_waypoints_server(
                         my_cancel.store(true, Ordering::SeqCst);
                         let cancelling = executing.begin_cancelling();
                         let _ = rest.await;
+                        stop_cmd(&h_cancel.cmd_pub);
                         eprintln!("vi_planner: tour cancelled by client");
                         cancelling
                             .cancelled_with(nav2_msgs::action::FollowWaypoints_Result::default())
@@ -526,16 +557,21 @@ pub fn follow_path_server(
                 let feedback = executing.feedback_publisher();
                 let (done_tx, done_rx) = futures::channel::oneshot::channel::<Outcome>();
                 let cancel_t = Arc::clone(&my_cancel);
+                let h_cancel = Arc::clone(&h);
                 std::thread::spawn(move || {
                     // Nav2 構成で `plan` を出すのは compute_path_to_pose の側。
                     let ctx = h.follow_ctx(tuning, false);
                     // BT 構成では投げ直しは BT (RecoveryNode) の仕事なので、
                     // ここは 1 回きり (run_goal を通さない)。
                     let outcome = run_follow(&ctx, goal, &cancel_t, &|p| {
-                        let _ = feedback.publish(nav2_msgs::action::FollowPath_Feedback {
-                            distance_to_goal: p.distance_remaining.unwrap_or(f64::NAN) as f32,
-                            speed: p.speed,
-                        });
+                        let mut message = nav2_msgs::action::FollowPath_Feedback::default();
+                        #[cfg(ros_distro = "lyrical")]
+                        let fields = &mut message.tracking_feedback;
+                        #[cfg(not(ros_distro = "lyrical"))]
+                        let fields = &mut message;
+                        fields.distance_to_goal = p.distance_remaining.unwrap_or(f64::NAN) as f32;
+                        fields.speed = p.speed;
+                        let _ = feedback.publish(message);
                     });
                     let _ = done_tx.send(outcome);
                 });
@@ -563,6 +599,7 @@ pub fn follow_path_server(
                         my_cancel.store(true, Ordering::SeqCst);
                         let cancelling = executing.begin_cancelling();
                         let _ = rest.await;
+                        stop_cmd(&h_cancel.cmd_pub);
                         eprintln!("vi_planner: cancelled by client");
                         cancelling.cancelled_with(nav2_msgs::action::FollowPath_Result::default())
                     }

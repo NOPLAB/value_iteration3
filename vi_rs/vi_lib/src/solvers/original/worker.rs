@@ -31,7 +31,14 @@ impl ValueIterator {
             let order_len = self.sweep_orders[order_idx].len();
             for k in 0..order_len {
                 let i = self.sweep_orders[order_idx][k] as usize;
-                max_delta = max_delta.max(self.value_iteration_at(i));
+                max_delta = max_delta.max(value_iteration_raw(
+                    &mut self.states,
+                    &self.actions,
+                    i,
+                    self.cell_num_x,
+                    self.cell_num_y,
+                    self.cell_num_t,
+                ));
             }
             if let Some(st) = self.thread_status.get_mut(&id) {
                 st.delta = (max_delta >> PROB_BASE_BIT) as f64; // ★二重シフト (報告用)

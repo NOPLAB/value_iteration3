@@ -59,7 +59,8 @@ use vi_bench::params::{canonical_actions, MAX_ACTION_FW_M, N_THETA};
 use vi_bench::pgm::{self, Occupancy, PgmMap};
 use vi_lib::params::{MAX_COST, PROB_BASE};
 use vi_lib::solvers::frontier2d_sparse_compact::{
-    default_threads, mapped_goal_cell_count, solve_compact_mapped, CompactSink, MmapSink, RamSink,
+    default_threads, mapped_goal_cell_count, solve_compact_mapped, CompactOutputLayout, CompactSink,
+    MmapSink, RamSink,
 };
 use vi_lib::solvers::{solve, U64SolveStats, U64Solver, REACH_THRESH as REACH};
 use vi_lib::{Action, OccupancyGrid, Quaternion, State, ValueIterator};
@@ -151,6 +152,14 @@ struct Args {
     /// 未指定なら RAM 出力。巨大マップで出力の O(total) RAM を避けたいとき指定する。
     #[arg(long)]
     compact_out_dir: Option<PathBuf>,
+
+    /// Optional warm start: a value field in the `--dump-value` format (θ-min seconds,
+    /// NaN = unreachable) written into every θ of each free non-goal cell before the
+    /// solve. `seed_frontier_2d` then seeds every finite cell, so a resweep-capable
+    /// solver relaxes the given field to the fixed point instead of descending from
+    /// MAX_COST — the CNN-warm-start experiment in `vi_ml/`.
+    #[arg(long)]
+    init_value: Option<PathBuf>,
 
     /// Optional path to dump the converged value field (min over theta, seconds)
     /// as a binary `[i32 ow][i32 oh][f32 ow*oh]` (row-major `v[ix + ow*iy]`,
@@ -438,7 +447,9 @@ fn main() -> ExitCode {
         let stats = match solver {
             U64Solver::Frontier2DSparseCompact { band } => {
                 let bo = if band == 0 { None } else { Some(band) };
-                let nstates = states as usize; // ow·oh·nt（vi.states を作らない）。
+                let layout = CompactOutputLayout::new(&grid, None, THETA_CELL_NUM as usize);
+                let nstates = layout.states();
+                eprintln!("  output stores {nstates} states");
                 let nthreads = default_threads();
                 // mapped 経路: states（O(total)）を確保せず、マップ + ゴールから直接解く。出力は
                 // sink（--compact-out-dir でディスク mmap、なければ RAM）に確定。
@@ -463,21 +474,18 @@ fn main() -> ExitCode {
                         &std::sync::atomic::AtomicBool::new(false),
                     )
                 };
-                let (s, sink): (_, Box<dyn CompactSink>) = if let Some(dir) = &args.compact_out_dir {
+                let mut sink = if let Some(dir) = args.compact_out_dir.as_ref().filter(|_| nstates != 0) {
                     eprintln!(
                         "  output: disk mmap at {} ({} states, ~{:.2} GB on disk)",
                         dir.display(),
                         nstates,
                         nstates as f64 * 12.0 / 1e9,
                     );
-                    let mut sink = MmapSink::new(dir, nstates).expect("create mmap output sink");
-                    let st = run(&mut sink);
-                    (st, Box::new(sink))
+                    layout.pack(MmapSink::new(dir, nstates).expect("create mmap output sink"))
                 } else {
-                    let mut sink = RamSink::new(nstates);
-                    let st = run(&mut sink);
-                    (st, Box::new(sink))
+                    layout.pack(RamSink::new(nstates))
                 };
+                let s = run(sink.as_mut());
                 eprintln!(
                     "  memory: resident_blocks_peak={}/{} ({:.1} MB)  freed_blocks={}  resident_cols_peak={}/{}  map_floor={:.1} MB",
                     s.peak_resident_blocks,
@@ -494,6 +502,32 @@ fn main() -> ExitCode {
             _ => {
                 // Reuse the prebuilt ValueIterator for the first solver; rebuild for the rest.
                 let mut vi = prebuilt.take().unwrap_or_else(|| build());
+                if let Some(path) = &args.init_value {
+                    let raw = std::fs::read(path).expect("read --init-value");
+                    let iw = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+                    let ih = i32::from_le_bytes(raw[4..8].try_into().unwrap());
+                    assert_eq!((iw, ih), (ow, oh), "--init-value dims must match the grid");
+                    let mut seeded = 0usize;
+                    for iy in 0..oh {
+                        for ix in 0..ow {
+                            let o = 8 + 4 * (ix + ow * iy) as usize;
+                            let v = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+                            if !v.is_finite() || v < 0.0 {
+                                continue;
+                            }
+                            let c = (v as f64 * PROB_BASE as f64) as u64;
+                            for it in 0..THETA_CELL_NUM {
+                                let idx = vi.to_index(ix, iy, it) as usize;
+                                let s = &mut vi.states[idx];
+                                if s.free && !s.final_state {
+                                    s.total_cost = c;
+                                    seeded += 1;
+                                }
+                            }
+                        }
+                    }
+                    eprintln!("warm start: {seeded} states seeded from {}", path.display());
+                }
                 let st = solve(&mut vi, solver, budget);
                 solved_vi = Some(vi);
                 st
