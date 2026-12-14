@@ -2,7 +2,8 @@
 //!
 //! `core::follow` の判断器 (greedy / DWA / MPPI) が「1 tick でどの行動を出すか」
 //! を決めるのに対し、ここはそれを回す**制御ループ**そのもの: 窓の移動 → スキャン
-//! 注入 → 予算内の再反復 → 行動の配信、を `control_frequency` で繰り返す。
+//! スキャン注入 → 非同期に精密化された場から判断 → 行動配信を繰り返す。
+//! `control_frequency` は入力・指令の周期で、価値反復は独立 worker が担う。
 //!
 //! [`run_follow`] が 1 回きりの追従 (`follow_path` = BT 構成)、[`run_goal`] が
 //! それを「失敗したら場を落ち着かせて投げ直す」で包んだもの (standalone)、
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant};
 use vi_lib::bridge::PoseView;
 
 use vi_planner::core::{
-    lock, mode_count, quality_shift, spread_m, try_lock, value_grid_on, Decision, PlanError,
+    lock, mode_count, quality_shift, spread_m, try_lock, try_lock_until, value_grid_on,
+    weighted_modes, Decision, PlanError,
 };
 
 use super::handles::FollowCtx;
@@ -24,9 +26,6 @@ use super::msg::{poses_to_path, ros_grid_from, stop_cmd};
 #[derive(Clone, Copy)]
 pub struct FollowTuning {
     pub period: Duration,
-    pub refine_budget: Duration,
-    /// pose 欠落 / 方策なしをこの連続 tick 数で追従失敗とみなす。
-    pub failure_ticks_limit: u32,
     /// belief が多峰のとき QMDP (`decide_qmdp`) で行動を選ぶ (単峰は従来どおり)。
     pub qmdp: bool,
     /// σ に応じた壁際マージンの膨張が有効か (`PlanConfig::sigma_margin_gain > 0`)。
@@ -36,8 +35,15 @@ pub struct FollowTuning {
     pub scan_quality_gate: f64,
     /// ロスト中に判別点へ走る能動的再定位 (`prepare_reloc_goal` + QMDP)。
     pub active_reloc: bool,
-    /// 能動的再定位を諦めて通常の停止待ちに戻すまでの tick 数。
+    /// 能動的再定位を諦めて通常の停止待ちに戻すまでの tick 数 (creep も共有)。
     pub reloc_ticks_limit: u32,
+    /// ロスト中のスキャン反射 creep (`ctrl::lost_creep`) — `belief_recovery` で
+    /// 有効。相関観測ゲートは静止スキャンを読み捨てるので、動き続けないと
+    /// belief が二度と更新されない凍結デッドロックになる (viola_bench の
+    /// 対照実験で実測)。core も判別場も要らないので compact 構成でも動く。
+    pub lost_creep: bool,
+    /// creep がスキャンを読む最大レンジ [m] (belief_max_range)。
+    pub scan_max_range: f64,
 }
 
 /// QMDP に渡す belief 仮説の上限。ヒストグラムの上位セルだけで質量の大半を
@@ -69,6 +75,12 @@ enum Reloc {
 /// (廊下 1 本ぶん) より小さい値。
 // ponytail: 定数。地図の粒度で調整が要るならパラメータへ昇格。
 const QMDP_MIN_SEP_M: f64 = 0.5;
+
+/// QMDP へ渡す仮説の峰への集約 ([`weighted_modes`]): 峰の分離と峰数の上限。
+/// viola_bench の津田沼で確定した値 (生 top-64 は veto の積み上げで NoAction
+/// 94% — 集約で 0)。
+const QMDP_MODE_SEP_M: f64 = 1.0;
+const QMDP_MODES: usize = 4;
 
 pub enum Outcome {
     Reached,
@@ -106,10 +118,11 @@ pub fn run_follow(
     cancel: &AtomicBool,
     report: &dyn Fn(&FollowProgress),
 ) -> Outcome {
-    let FollowCtx { core, latest_pose, localizer, scan_queue, cmd_pub, plan_pub, viz, tuning } =
-        *ctx;
+    let FollowCtx {
+        core, latest_pose, localizer, scan_queue, clock, cmd_pub, plan_pub, viz, tuning,
+    } = *ctx;
     // ── 1. 価値関数の用意 (広域側が既に解いていれば何もしない) ──
-    {
+    let has_no_entry = {
         let mut core = core.lock().unwrap();
         // solve が要るときだけ止める。BT が同じ経路を再送するたびに 0 速度を
         // 挟むと 1Hz のリプラン周期で走行がぎくしゃくするので、キャッシュ
@@ -123,7 +136,7 @@ pub fn run_follow(
         // 早期走り出し (early_start) の起点。solve のあいだ機体は止まっているので、
         // ここで読んだ姿勢は走り出すときの姿勢そのもの。まだ pose が来ていなければ
         // 打ち切らずに最後まで解く (下の制御ループはどのみち pose を待つ)。
-        let from = *latest_pose.lock().unwrap();
+        let from = latest_pose.get();
         let prepared = core.prepare_goal_with_progress(goal, from, cancel, &mut |vi| {
             let Some(v) = viz else { return };
             if !v.due(&mut last_viz) {
@@ -173,9 +186,11 @@ pub fn run_follow(
         // なので、経路が引けなくても走れる。BT 構成ではこの失敗が
         // `ComputePathToPose` の失敗 = ゴールの失敗だった。
         if let Some(pp) = plan_pub {
-            let from = *latest_pose.lock().unwrap();
+            let from = latest_pose.get();
             if let Some(from) = from {
-                match core.plan(from, goal, cancel) {
+                match core.plan_with_recovery_scan(from, goal, cancel, &mut |_| {}, || {
+                    lock(scan_queue).latest_posed()
+                }) {
                     Ok((poses, _)) => {
                         let stamp = pp.clock.now().to_sec_nanosec().unwrap_or((0, 0));
                         let _ =
@@ -188,26 +203,28 @@ pub fn run_follow(
                 }
             }
         }
-    } // ここでロックを解放 — 以降は tick ごとに取り直す。
+        core.has_no_entry()
+    }; // ここでロックを解放 — 以降は tick ごとに取り直す。
 
     // ── 2. 制御ループ ──
-    // tick の中では取得した guard が `core` を隠すので、guard を手放したあとに
-    // 本体へ触るための別名を先に取っておく。
-    let shared = core;
-    let mut failure_ticks = 0u32;
+    let _region = super::sweep::LocalRegion::claim(core);
     // ロックを連続で取れなかった tick 数 (下の try_lock を参照)。
     let mut busy_ticks = 0u32;
     let mut last_viz: Option<Instant> = None;
     let mut reloc = Reloc::Idle;
     let mut reloc_ticks = 0u32;
+    // creep の回頭コミット (前 tick の回頭成分 — lost_creep の doc 参照)。
+    let mut creep_rot = 0.0f64;
     loop {
         let tick_start = Instant::now();
+        // cancel では止めない。BT は経路が更新されるたびに follow_path を送り直す
+        // ので、ここで 0 速度を出すとリプランのたびに停止が挟まる。後続の追従が
+        // そのまま指令を引き継ぎ、クライアントの cancel はサーバ側で止める。
         if cancel.load(Ordering::Relaxed) {
-            stop_cmd(cmd_pub);
             return Outcome::Preempted;
         }
 
-        let pose = *latest_pose.lock().unwrap();
+        let pose = latest_pose.get();
         // 能動的再定位から復帰した直後: キャッシュには再定位場が載っている。
         // 下の「goal replaced」プリエンプトと誤認する前に本来のゴールを解き直す
         // (再定位中に本当に別の追従ゴールが来る形は cancel 経由で上で抜けている)。
@@ -235,7 +252,6 @@ pub fn run_follow(
                 }
                 reloc = Reloc::Idle;
                 reloc_ticks = 0;
-                failure_ticks = 0;
             }
         }
         let Some(pose) = pose else {
@@ -243,26 +259,37 @@ pub fn run_follow(
             // resetting / 全地図 belief の一様混合リセット) を待つ。active_reloc なら
             // 仮説を判別する地点の多目標場を解き、QMDP で走って復帰を早める
             // (core::prepare_reloc_goal の doc)。
-            let mut acted = false;
-            if tuning.active_reloc
-                && reloc_ticks < tuning.reloc_ticks_limit
-                && !matches!(reloc, Reloc::GaveUp)
-            {
+            // どの経路も最新スキャンしか見ないので先に 1 回だけ引く (スキャンは
+            // コールバックで localizer に反映済みなので、ここで消費してよい)。
+            let last_scan = scan_queue.lock().unwrap().take_pending()
+                .pop()
+                .map(|observation| observation.scan);
+            // ロスト中の走行予算は再定位 QMDP と creep で共有する。予算切れ後は
+            // 停止待ちに戻り、姿勢の復帰かキャンセルを待ち続ける。
+            let lost_budget = reloc_ticks < tuning.reloc_ticks_limit;
+            if lost_budget && (tuning.active_reloc || tuning.lost_creep) {
                 reloc_ticks += 1;
+            }
+            let mut acted = false;
+            if tuning.active_reloc && lost_budget && !matches!(reloc, Reloc::GaveUp) {
                 acted = 'reloc: {
-                    // localizer → core の順 (入れ子ロックを作らない)。
+                    // localizer → core の順 (入れ子ロックを作らない)。QMDP へは
+                    // 生の top-64 セルでなく峰へ集約した仮説を渡す — 広い地図の
+                    // 多峰 belief では Q の薄まりと veto の積み上げで NoAction に
+                    // 張り付く (weighted_modes の doc、津田沼で実測 94% → 0)。
                     let (hyps, targets) = {
                         let l = lock(localizer);
-                        (l.top_cells(QMDP_TOP_K), l.reloc_targets())
+                        (
+                            weighted_modes(&l.top_cells(QMDP_TOP_K), QMDP_MODE_SEP_M, QMDP_MODES),
+                            l.reloc_targets(),
+                        )
                     };
                     if hyps.len() < 2 {
                         break 'reloc false;
                     }
                     // 近接ガード: 姿勢が無く local_penalty を置けないので、生の
-                    // 最近接レンジで守る (スキャンはコールバックで localizer に
-                    // 反映済みなので捨ててよい)。
-                    let scans = std::mem::take(&mut *scan_queue.lock().unwrap());
-                    if scans.last().is_some_and(|s| {
+                    // 最近接レンジで守る。
+                    if last_scan.as_ref().is_some_and(|s| {
                         s.ranges
                             .iter()
                             .filter(|r| r.is_finite() && **r > 0.0)
@@ -304,7 +331,7 @@ pub fn run_follow(
                             let _ = cmd_pub.publish(tw);
                             let mut l = lock(localizer);
                             l.predict(fw, rot_deg, tuning.period.as_secs_f64());
-                            *lock(latest_pose) = l.pose();
+                            latest_pose.set(l.pose());
                             true
                         }
                         // Goal = 判別点に到着 / NoAction — 止まって観測を待つ。
@@ -315,20 +342,39 @@ pub fn run_follow(
                     }
                 };
             }
-            if acted {
-                failure_ticks = 0;
-            } else {
-                stop_cmd(cmd_pub);
-                failure_ticks += 1;
-                if failure_ticks >= tuning.failure_ticks_limit {
-                    return Outcome::Failed("no robot pose for too long".into());
+            if !acted && tuning.lost_creep && lost_budget && !latest_pose.requires_fresh_stamp()
+                && !has_no_entry
+            {
+                // スキャン反射の creep (`ctrl::lost_creep`) — 判別場が立たない間
+                // (単峰・targets なし・compact の GaveUp) も動き続ける。安全判定は
+                // 仮説地図でなくスキャンそのもの。相関観測ゲートは静止スキャンを
+                // 読み捨てるので、ここで止まると belief が二度と更新されない
+                // 凍結デッドロックになる (viola_bench の対照実験)。
+                if let Some(s) = &last_scan {
+                    let (fw, rot_deg) =
+                        vi_lib::ctrl::lost_creep(s, None, tuning.scan_max_range, creep_rot);
+                    creep_rot = rot_deg;
+                    if fw != 0.0 || rot_deg != 0.0 {
+                        let mut tw = geometry_msgs::msg::Twist::default();
+                        tw.linear.x = fw;
+                        tw.angular.z = rot_deg.to_radians();
+                        let _ = cmd_pub.publish(tw);
+                        let mut l = lock(localizer);
+                        l.predict(fw, rot_deg, tuning.period.as_secs_f64());
+                        latest_pose.set(l.pose());
+                        acted = true;
+                    }
                 }
+            }
+            if !acted {
+                stop_cmd(cmd_pub);
             }
             if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
                 std::thread::sleep(rest);
             }
             continue;
         };
+        creep_rot = 0.0; // 回頭コミットはロストの連続区間内だけ
         // 追従が belief から要るもの 2 つ — QMDP 用の上位仮説と、スキャン注入の
         // 品質ゲート (直近補正の観測一致度 → 減衰段数) — を **1 回のロックで**
         // まとめて取る。core のロックの前に取るので (localizer → core) 入れ子は
@@ -356,7 +402,10 @@ pub fn run_follow(
         // 計画要求を受けると、その solve は数秒〜数十秒ロックを握り続ける。
         // ここでブロックすると、その間ずっと直前の速度指令が出たままロボットが
         // 走り続けることになる (velocity_smoother のタイムアウト任せにしない)。
-        let Some(mut core) = try_lock(core) else {
+        // worker は短い保持を繰り返すので、1 回の try_lock では数 tick 続けて外れ
+        // 停止指令が挟まる。周期の半分までは取り直す。
+        let period = tuning.period;
+        let Some(mut core) = try_lock_until(core, tick_start + period / 2) else {
             // 1〜2 tick 取れないのは同一ゴールのロールアウト待ち (BT の 1Hz
             // リプランはキャッシュヒットでも rollout + densify をロック内で回す)。
             // ここで毎回止めると、取り除いたはずの「1 秒ごとに 0 速度が挟まる」
@@ -366,7 +415,7 @@ pub fn run_follow(
             if busy_ticks >= BUSY_TICKS_BEFORE_STOP {
                 stop_cmd(cmd_pub);
             }
-            if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
+            if let Some(rest) = period.checked_sub(tick_start.elapsed()) {
                 std::thread::sleep(rest);
             }
             continue;
@@ -375,11 +424,14 @@ pub fn run_follow(
 
         // scan の取り込みはロックを取れた tick でだけ行う (取れなかった tick で
         // 捨てると、待っている間のスキャンが丸ごと失われる)。ビジーが続くと
-        // キューは 10 件の上限に張り付き、次に取れた tick でまとめて同一 pose の
-        // もとに注入される — スキャンコールバック側の上限はこのための蓋。
-        let scans = std::mem::take(&mut *scan_queue.lock().unwrap());
+        // キューは 10 件の上限に張り付き、次に取れた tick でまとめて注入される。
+        // 衝突判定に使うヒットは、キューに保持した各スキャンの観測姿勢で投影する。
+        let (scans, scan_stamp) = {
+            let mut queue = lock(scan_queue);
+            (queue.take_pending(), queue.latest_stamp())
+        };
 
-        let (decision, dist, window_grid) = {
+        let (decision, needs_scan, dist, window_grid) = {
             // 広域側が別ゴールを解いてキャッシュを差し替えていたら、その方策で
             // 走らせるわけにはいかない。既存のプリエンプトと同じ扱いで抜ける。
             if !core.is_cached_goal(goal) {
@@ -388,13 +440,12 @@ pub fn run_follow(
                 return Outcome::Preempted;
             }
             core.set_window(pose);
-            for scan in &scans {
-                core.observe_scan_gated(scan, pose, scan_shift);
+            for observation in &scans {
+                core.observe_scan_gated_from(&observation.scan, pose, observation.pose, scan_shift);
             }
             // 自己位置が曖昧なほど壁際のマージンを広げる (文献 4·2·2)。注入の後に
             // 置く — 帯は地図の壁から起こすので、スキャンの塗り直しと打ち消し合わない。
             core.inflate_by_sigma(sigma);
-            core.refine_for(tuning.refine_budget);
 
             // 可視化グリッドの作成はロック内 (states を読む) / 配信は外。
             let mut window_grid = None;
@@ -411,12 +462,20 @@ pub fn run_follow(
             // 集合は収束していても数千セルあるので、`hyps.len() >= 2` は常に真に
             // なり follow_controller が一度も動かない (tb3 デモで実測、
             // `mode_count` の doc 参照)。
+            let needs_scan = core.in_map_extension(pose);
             let decision = if mode_count(&hyps, QMDP_MIN_SEP_M) >= 2 {
-                core.decide_qmdp(&hyps)
+                // 生のセル集合でなく峰へ集約して渡す (weighted_modes の doc)。
+                core.decide_qmdp(&weighted_modes(&hyps, QMDP_MODE_SEP_M, QMDP_MODES))
             } else {
-                core.decide(pose)
+                core.decide_tick(pose)
             };
-            (decision, core.goal_distance(pose.x, pose.y), window_grid)
+            let decision = match decision {
+                Decision::Action { fw, rot_deg, .. } if !core.permits_motion(pose, fw, rot_deg) => {
+                    Decision::NoAction
+                }
+                safe => safe,
+            };
+            (decision, needs_scan, core.goal_distance(pose.x, pose.y), window_grid)
         };
         // ここで手放す。スコープ末尾まで持つと sleep の間もロックを握ったままに
         // なり、広域側の計画要求がほぼ通らなくなる。
@@ -432,7 +491,7 @@ pub fn run_follow(
         // ロックを握っていたので起こらなかった)。古いループの指令が新しい
         // ループの指令を上書きしないよう、publish の直前でもう一度観測する。
         if cancel.load(Ordering::Relaxed) {
-            stop_cmd(cmd_pub);
+            if needs_scan { stop_cmd(cmd_pub); }
             return Outcome::Preempted;
         }
 
@@ -443,6 +502,15 @@ pub fn run_follow(
                 return Outcome::Reached;
             }
             Decision::Action { fw, rot_deg, .. } => {
+                if (latest_pose.requires_fresh_stamp() && latest_pose.get().is_none())
+                    || (needs_scan && !lock(scan_queue).latest_is_fresh(clock, scan_stamp))
+                {
+                    stop_cmd(cmd_pub);
+                    if let Some(rest) = period.checked_sub(tick_start.elapsed()) {
+                        std::thread::sleep(rest);
+                    }
+                    continue;
+                }
                 // 本家 ViNode::decision: delta をそのまま速度指令に。
                 let mut tw = geometry_msgs::msg::Twist::default();
                 tw.linear.x = fw;
@@ -456,36 +524,19 @@ pub fn run_follow(
                 {
                     let mut l = lock(localizer);
                     l.predict(fw, rot_deg, tuning.period.as_secs_f64());
-                    *lock(latest_pose) = l.pose();
+                    latest_pose.set(l.pose());
                 }
                 speed = fw as f32;
-                failure_ticks = 0;
             }
             Decision::NoAction => {
+                // 方策が出るまで停止して待つ。スキャン注入と背景の精密化は続く。
                 stop_cmd(cmd_pub);
-                failure_ticks += 1;
             }
         }
 
         report(&FollowProgress { pose, distance_remaining: dist, speed });
 
-        if failure_ticks >= tuning.failure_ticks_limit {
-            stop_cmd(cmd_pub);
-            // まだ解き終わっていない場 (early_start) だったなら捨てる。方策が引けないのは
-            // 「経路の外の未確定領域に入った」形で起き得るが、キャッシュを
-            // 残したままだと BT が投げ直すたびに同じ場で同じ失敗を繰り返す
-            // (prepare_goal はキャッシュヒットで solve に入らない)。捨てておけば
-            // 次の要求が最後まで解き直す。収束済みの場なら何もしない。
-            if lock(shared).discard_partial() {
-                eprintln!(
-                    "vi_planner: dropped the not-yet-finished value function (early_start) after \
-                     {failure_ticks} ticks without an action; the next request solves it \
-                     to convergence"
-                );
-            }
-            return Outcome::Failed("no applicable action for too long".into());
-        }
-        if let Some(rest) = tuning.period.checked_sub(tick_start.elapsed()) {
+        if let Some(rest) = period.checked_sub(tick_start.elapsed()) {
             std::thread::sleep(rest);
         }
     }
@@ -494,20 +545,19 @@ pub fn run_follow(
 /// 止まったまま場を更新し続ける「待ち」。投げ直しの前に挟む。
 ///
 /// **Nav2 の BT の `Wait` はこれができない。** あちらが待っている間は
-/// `follow_path` が走っていないので `observe_scan` も `refine_for` も呼ばれず、
+/// `follow_path` が走っていないと `observe_scan` が呼ばれず、
 /// つまり `set_local_cost` の penalty 半減 — 一度«通れない»と塗った場所が
 /// «やっぱり通れる»に戻る唯一の経路 — が 1 段も進まない。待ち時間を延ばしても
-/// 場が同じままなら、投げ直しは同じ失敗を同じ場所で繰り返すだけになる
-/// (2026-08-04 の実機で `no_action_timeout_sec` を 15 秒へ延ばして確認: 粘らず、
-/// 1 点飛ばすまでが 2 分に伸びただけだった)。
+/// 場が同じままなら、投げ直しは同じ失敗を同じ場所で繰り返すだけになる。
 ///
-/// ここでは 0 速度を出しながら制御ループと同じ更新 (窓の移動 → スキャン注入 →
-/// 精密化) を回す。ロックの持ち方も制御ループと同じ `try_lock` で、掃きスレッド
+/// ここでは 0 速度を出しながら窓を移動してスキャンを注入し、独立 worker が
+/// 精密化する。ロックの持ち方も制御ループと同じ `try_lock` で、掃きスレッド
 /// からも先読みからも取り上げない。
 ///
 /// 戻り値は「最後まで待てたか」。false は cancel された。
 pub fn run_settle(ctx: &FollowCtx, cancel: &AtomicBool, dur: Duration) -> bool {
     let FollowCtx { core, latest_pose, localizer, scan_queue, cmd_pub, tuning, .. } = *ctx;
+    let _region = super::sweep::LocalRegion::claim(core);
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
         let tick_start = Instant::now();
@@ -516,17 +566,16 @@ pub fn run_settle(ctx: &FollowCtx, cancel: &AtomicBool, dur: Duration) -> bool {
         }
         stop_cmd(cmd_pub);
 
-        let pose = *latest_pose.lock().unwrap();
+        let pose = latest_pose.get();
         if let Some(pose) = pose {
             if let Some(mut c) = try_lock(core) {
                 let scan_shift =
                     quality_shift(lock(localizer).quality(), tuning.scan_quality_gate);
-                let scans = std::mem::take(&mut *scan_queue.lock().unwrap());
+                let scans = scan_queue.lock().unwrap().take_pending();
                 c.set_window(pose);
-                for scan in &scans {
-                    c.observe_scan_gated(scan, pose, scan_shift);
+                for observation in &scans {
+                    c.observe_scan_gated_from(&observation.scan, pose, observation.pose, scan_shift);
                 }
-                c.refine_for(tuning.refine_budget);
             }
         }
 

@@ -9,9 +9,8 @@ use std::sync::Barrier;
 use crate::params::MAX_COST;
 use crate::value_iterator::ValueIterator;
 
-// フロンティアには実績ある word 並列 Bitboard を再利用する（u16 frontier の高速化の源）。
-// Bitboard は値の型に非依存なので u64 モデルでもそのまま使える。dilate は theta periodic。
-pub(crate) use crate::bitboard::{Bitboard2D, Bitboard3D};
+// フロンティア膨張には行スパン付き 2 パス分離膨張 (Frontier2D) を使う。
+pub(crate) use crate::frontier::{dilate_2d_once, Frontier2D};
 
 pub mod block;
 #[cfg(test)]
@@ -27,6 +26,12 @@ pub mod frontier3d;
 pub mod observe;
 pub mod original;
 pub mod pyramid;
+pub mod ordered;
+pub mod schur;
+#[cfg(feature = "cuda")]
+pub mod schur_gpu;
+#[cfg(feature = "cuda")]
+pub mod frontier_gpu;
 pub mod stack;
 pub mod stream;
 pub mod priority;
@@ -54,25 +59,28 @@ pub(crate) fn displacement(vi: &ValueIterator) -> (i32, i32, i32) {
 }
 
 /// 初期フロンティア種: `total_cost < MAX_COST` のセル（`set_goal` 後の `final_state` セル）。
-pub(crate) fn seed_frontier(vi: &ValueIterator) -> Bitboard3D {
-    let mut bb = Bitboard3D::new(vi.cell_num_x as u32, vi.cell_num_y as u32, vi.cell_num_t as u32);
+pub(crate) fn seed_frontier(vi: &ValueIterator) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
     for s in &vi.states {
         if s.total_cost < MAX_COST {
-            bb.set(s.ix as u32, s.iy as u32, s.it as u32);
+            out.push((s.ix as u32, s.iy as u32, s.it as u32));
         }
     }
-    bb
+    out
 }
 
-/// 初期フロンティア種 (2D): いずれかの θ で `total_cost < MAX_COST` の (ix,iy)。
-pub(crate) fn seed_frontier_2d(vi: &ValueIterator) -> Bitboard2D {
-    let mut bb = Bitboard2D::new(vi.cell_num_x as u32, vi.cell_num_y as u32);
+/// 初期フロンティア種 (2D): いずれかの θ で `total_cost < MAX_COST` の `(ix, iy)`（重複なし）。
+pub(crate) fn seed_frontier_2d(vi: &ValueIterator) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
     for s in &vi.states {
         if s.total_cost < MAX_COST {
-            bb.set(s.ix as u32, s.iy as u32);
+            let xy = (s.ix as u32, s.iy as u32);
+            if out.last() != Some(&xy) {
+                out.push(xy);
+            }
         }
     }
-    bb
+    out
 }
 
 /// 収束後の最終 argmin パス（並列・読み取り専用）の共通実装。frontier2d_par /
@@ -91,14 +99,14 @@ pub(crate) fn final_policy_parallel<S, C>(
     mx: i32,
     my: i32,
     row_stride: i64,
-    precomp: &[Vec<Vec<(i64, u64)>>],
+    precomp: &[Vec<frontier2d_pad::ActionTransitions>],
     nthreads: usize,
     skip: S,
     cost: C,
 ) -> Vec<Option<usize>>
 where
     S: Fn(usize) -> bool + Sync,
-    C: Fn(&[(i64, u64)], i64) -> u64 + Sync,
+    C: Fn(&frontier2d_pad::ActionTransitions, i64) -> u64 + Sync,
 {
     let n = (nx * ny * nt) as usize;
     let rows: Vec<i32> = (0..ny).collect();
@@ -275,6 +283,8 @@ where
         let interval = obs_interval.max(1) as u64;
         let mut next_boundary: u64 = interval;
         let mut iter_count: u32 = 0;
+        let mut dilator = Frontier2D::new(nx as u32, ny as u32);
+        let mut touched: Vec<(u32, u32)> = Vec::new();
         let mut outcome: Option<SolveOutcome> = None;
         loop {
             // SAFETY: compute 相 (B2 後〜B1 前)。
@@ -288,18 +298,13 @@ where
             // ここでは全ワーカーが B2 で待機している (compute 書き込みは静止) ので、
             // boundary の具現化 (write_back / argmin) は共有配列を安全に読める。
             iter_count += 1;
-            let mut any = false;
-            let mut nf = Bitboard2D::new(nx as u32, ny as u32);
+            touched.clear();
             for i in 0..nthreads {
                 // SAFETY: B1 後、各 changed[i] への書きは完了し可視。
                 let cl = unsafe { &*shared.changed.add(i) };
-                if !cl.is_empty() {
-                    any = true;
-                }
-                for &(ixu, iyu) in cl {
-                    nf.set(ixu, iyu);
-                }
+                touched.extend_from_slice(cl);
             }
+            let any = !touched.is_empty();
             let updates_now = updates_total.load(Ordering::Relaxed);
             let mut flow = SolveFlow::Continue;
             if any && iter_count < max_iter && iter_count as u64 >= next_boundary {
@@ -307,7 +312,7 @@ where
                 flow = boundary(iter_count, updates_now);
             }
             if any && iter_count < max_iter && flow == SolveFlow::Continue {
-                let mut next: Vec<(u32, u32)> = nf.dilate(dx, dy).enumerate().collect();
+                let mut next = dilator.dilate(&touched, dx, dy);
                 // 対称 Gauss-Seidel 風: 走査方向をラウンドごとに反転。
                 if iter_count % 2 == 1 {
                     next.reverse();
@@ -358,27 +363,34 @@ pub enum U64Solver {
     StreamMimic,
     PriorityLabelSetting,
     PriorityLabelCorrecting,
+    /// タイル通過行列 (ミンプラス Schur 補元): ゴール非依存の前計算 → ポータル
+    /// Dijkstra + タイル復元 → frontier2d 掃き直しで固定点まで ([`schur`])。
+    /// 処女でない場 (掃き直し / local_penalty あり) は frontier2d へ委譲。
+    SchurPortal { tile: u32, portal_thetas: u32 },
 }
 
 impl U64Solver {
+    /// Accepted solver names with their default parameters. Shared with conformance.
+    pub const NAMED_DEFAULTS: &[(&str, Self)] = &[
+        ("reference", Self::Reference),
+        ("frontier3d", Self::Frontier3D),
+        ("frontier2d", Self::Frontier2D),
+        ("frontier2d_par", Self::Frontier2DPar),
+        ("frontier2d_par_unsafe", Self::Frontier2DParUnsafe),
+        ("frontier2d_fused", Self::Frontier2DFused),
+        ("frontier2d_sparse", Self::Frontier2DSparse),
+        ("frontier2d_sparse_compact", Self::Frontier2DSparseCompact { band: 0 }),
+        ("frontier_stack", Self::FrontierStack),
+        ("block_refine", Self::BlockRefine),
+        ("pyramid_sweep", Self::PyramidSweep),
+        ("stream_mimic", Self::StreamMimic),
+        ("prio_ls", Self::PriorityLabelSetting),
+        ("prio_lc", Self::PriorityLabelCorrecting),
+        ("schur", Self::SchurPortal { tile: 32, portal_thetas: 8 }),
+    ];
+
     pub fn from_name(s: &str) -> Option<Self> {
-        Some(match s {
-            "reference" => U64Solver::Reference,
-            "frontier3d" => U64Solver::Frontier3D,
-            "frontier2d" => U64Solver::Frontier2D,
-            "frontier2d_par" => U64Solver::Frontier2DPar,
-            "frontier2d_par_unsafe" => U64Solver::Frontier2DParUnsafe,
-            "frontier2d_fused" => U64Solver::Frontier2DFused,
-            "frontier2d_sparse" => U64Solver::Frontier2DSparse,
-            "frontier2d_sparse_compact" => U64Solver::Frontier2DSparseCompact { band: 0 },
-            "frontier_stack" => U64Solver::FrontierStack,
-            "block_refine" => U64Solver::BlockRefine,
-            "pyramid_sweep" => U64Solver::PyramidSweep,
-            "stream_mimic" => U64Solver::StreamMimic,
-            "prio_ls" => U64Solver::PriorityLabelSetting,
-            "prio_lc" => U64Solver::PriorityLabelCorrecting,
-            _ => return None,
-        })
+        Self::NAMED_DEFAULTS.iter().find_map(|(name, solver)| (*name == s).then_some(*solver))
     }
 }
 
@@ -415,6 +427,27 @@ pub struct SolverCaps {
     pub out_of_core: bool,
     /// マルチスレッド (`VI_THREADS`) を使うか。
     pub parallel: bool,
+    /// **収束後の場を掃き直せるか** — 解き終わった `states` に後から
+    /// `local_penalty` を足して同じソルバを再度回したとき、全走査 (Reference) と
+    /// 同じ不動点まで届くか。
+    ///
+    /// 白紙から解く限り値は `MAX_COST` から単調に下がるので、「値が下がったら
+    /// 伝播する」という条件で足りる。**掃き直しでは向きが逆になる**:
+    /// `ValueIteratorLocal::set_local_cost` はヒット点にコストを足して値を
+    /// 上げるので、下降しか追わないソルバは 1 ラウンドで活性集合が空になり、
+    /// 掃いた気になったまま古い値を残す (エラーは出ない)。
+    ///
+    /// false になるのは条件式では直らない 2 系統:
+    /// - アウトオブコア (`Frontier2DSparseCompact`): 確定値は別配列へ書き出して
+    ///   ブロックを解放するので、緩和し直す対象がそもそも残っていない。
+    /// - 優先度キュー (`PriorityLabelSetting` / `PriorityLabelCorrecting`):
+    ///   値の昇順に確定していく前提が上昇で崩れる (押し込んだラベルが stale に
+    ///   なって伝播が死ぬ)。上昇を扱うには rhs 値と二重キーが要る = D\* Lite /
+    ///   LPA\* の系統で、別アルゴリズム。
+    ///
+    /// 使い道は `vi_planner` の狭域 → 広域フィードバック (走行中にレーザーが窓の
+    /// 中へ建てた壁を地図全域へ広げる掃き直し)。
+    pub resweep: bool,
 }
 
 impl U64Solver {
@@ -430,6 +463,11 @@ impl U64Solver {
         SolverCaps {
             exact,
             partial,
+            // 掃き直せないのは確定 + 退避の compact と、昇順確定の優先度キュー系。
+            resweep: !matches!(
+                *self,
+                Frontier2DSparseCompact { .. } | PriorityLabelSetting | PriorityLabelCorrecting
+            ),
             out_of_core: matches!(self, Frontier2DSparseCompact { .. }),
             parallel: matches!(
                 self,
@@ -500,6 +538,12 @@ pub fn solve_observed(
         U64Solver::PriorityLabelCorrecting => {
             priority::priority_solve_observed(vi, max_iter, false, obs)
         }
+        U64Solver::SchurPortal { tile, portal_thetas } => schur::schur_solve_observed(
+            vi,
+            max_iter,
+            obs,
+            schur::SchurConfig { tile: tile as i32, portal_thetas: portal_thetas as i32, spacing: 16 },
+        ),
     }
 }
 
@@ -640,7 +684,7 @@ mod helper_tests {
         let seed = seed_frontier(&vi);
         let n_final = vi.states.iter().filter(|s| s.total_cost < crate::params::MAX_COST).count();
         assert!(n_final > 0, "goal セルが存在するはず");
-        assert_eq!(seed.popcount(), n_final as u64);
+        assert_eq!(seed.len(), n_final);
     }
 
     #[test]
@@ -662,5 +706,13 @@ mod helper_tests {
         assert!(matches!(U64Solver::from_name("frontier3d"), Some(U64Solver::Frontier3D)));
         assert!(matches!(U64Solver::from_name("reference"), Some(U64Solver::Reference)));
         assert!(U64Solver::from_name("nope").is_none());
+        assert_eq!(
+            U64Solver::from_name("frontier2d_sparse_compact"),
+            Some(U64Solver::Frontier2DSparseCompact { band: 0 }),
+        );
+        assert_eq!(
+            U64Solver::from_name("schur"),
+            Some(U64Solver::SchurPortal { tile: 32, portal_thetas: 8 }),
+        );
     }
 }

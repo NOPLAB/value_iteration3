@@ -11,17 +11,18 @@ publish = false
 
 [dependencies]
 anyhow  = "1"
+cpu-time = "1"
 # main.rs が action コールバック (rclrs の futures エグゼキュータ) と
 # 計画/追従スレッドを橋渡しする oneshot チャネルに使う。
 futures = "0.3"
 vi_lib = { path = "../vi_lib" }
 
 # ROS deps。colcon-ros-cargo の生成 config が [patch.crates-io] でローカル
-# ビルド済みクレートへ差し替える。nav2_msgs は Docker の ros2_rust
-# ワークスペースでソースビルドして Rust バインディングを得る。
+# ビルド済みクレートへ差し替える。
 rclrs         = "*"
 nav_msgs      = "*"
 geometry_msgs = "*"
 sensor_msgs   = "*"
 nav2_msgs     = "*"
 tf2_msgs      = "*"
+vi_costmap_msgs = "*"

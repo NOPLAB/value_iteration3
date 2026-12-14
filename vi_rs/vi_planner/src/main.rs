@@ -22,7 +22,7 @@
 //!   1. `Context::default_from_env` + basic executor + node 作成
 //!   2. パラメータ宣言・検証 (行動集合と θ 数は起動パラメータがそのまま効く)
 //!   3. `VI_THREADS` 設定 (vi_threads > 0 のとき)
-//!   4. /map 受信 (transient_local, 初回メッセージまでブロック)
+//!   4. 選択した地図を受信 (transient_local, 初回メッセージまでブロック)
 //!   5. PlannerCore 構築 (静的地図前提) + 先読みワーカー (`waypoint_prefetch`)
 //!   6. pose / scan / waypoints 購読 + cmd_vel パブリッシャ + action サーバ配線
 //!      (常に 2 つ、`standalone` ならさらに 2 つ)
@@ -37,8 +37,8 @@
 //!   - solve 中はロックを保持する (cancel は `solve_chunk` ごとに観測するので
 //!     プリエンプトは効く)。BT は ComputePathToPose → FollowPath の順に呼ぶので、
 //!     実際に solve するのは広域側の 1 回だけになる。
-//!   - 追従の制御ループは **tick ごとに取得・解放**する。10Hz・予算 40ms なので、
-//!     1Hz のロールアウトは tick の隙間に入る。
+//!   - 追従の制御ループは **tick ごとに取得・解放**する。価値反復は独立した
+//!     local/global worker がスナップショット上で並行し、反映時だけロックする。
 //!   - 先読みワーカー (`waypoint_prefetch`) は**この Mutex を一度も取らない**。
 //!     自分の予備の核を別に持っていて、解けた場だけを受け渡す
 //!     (`core::Prefetcher`)。握らせると、無くしたはずの停止がそのまま戻る。
@@ -59,7 +59,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as ACtx, Result};
+use anyhow::{bail, Context as ACtx, Result};
 
 use vi_lib::bridge::PoseView;
 
@@ -68,9 +68,10 @@ use vi_planner::core::lock;
 use rclrs::*;
 
 use node::follow_loop::{FollowTuning, RetryTuning};
-use node::handles::{Handles, PlanPub, Viz};
+use node::handles::{Handles, PlanPub, ScanObservation, Viz};
 use node::msg::{pose_view_from, vi_scan_from};
 use node::params::{read_params, validate};
+use node::pose::PoseSlot;
 use node::servers::{self, Wiring};
 
 fn main() -> Result<()> {
@@ -82,15 +83,31 @@ fn main() -> Result<()> {
     // 2. Parameters + validation.
     let params = read_params(&node).context("reading parameters")?;
     let solver = validate(&params).context("validating parameters")?;
+    let subscribe_goal_pose = params.follow && params.subscribe_goal_pose;
 
     // 3. sparse 系ソルバのスレッド数 (n_threads() が VI_THREADS を読む)。
     if params.vi_threads > 0 {
         std::env::set_var("VI_THREADS", params.vi_threads.to_string());
     }
 
-    // 4. Wait for /map.
-    let map_msg = node::boot::wait_for_map(&node, &mut executor, params.map_wait_sec)
-        .context("waiting for /map")?;
+    // 4. Subscribe only to the selected map source.
+    let (map_msg, costs) = if params.costmap_topic.is_empty() {
+        (
+            node::boot::wait_for_map(&node, &mut executor, params.map_wait_sec)
+                .context("waiting for map")?,
+            None,
+        )
+    } else {
+        let (grid, costs) = node::costmap::load(&node, &mut executor, &params)?;
+        (grid, Some(costs))
+    };
+    if map_msg.header.frame_id.is_empty() || map_msg.header.frame_id != params.global_frame {
+        bail!(
+            "selected map must be in global_frame {:?}, got {:?}",
+            params.global_frame,
+            map_msg.header.frame_id,
+        );
+    }
     eprintln!(
         "vi_planner: got map {}x{} @{}m",
         map_msg.info.width, map_msg.info.height, map_msg.info.resolution
@@ -98,21 +115,23 @@ fn main() -> Result<()> {
 
     // 5. PlannerCore (広域・狭域が共有する唯一の価値関数) + 自己位置推定 +
     //    先読みワーカー。メモリ見積もりと「起動を止める」判断は build_core の中。
-    let (core, localizer, prefetch) = node::boot::build_core(&params, solver, &map_msg)?;
+    let (core, localizer, prefetch) =
+        node::boot::build_core(&params, solver, &map_msg, costs)?;
     drop(map_msg);
 
     // 6. 共有ハンドル束 (核・姿勢・スキャン・cmd_vel・可視化・表示用経路)。
     //    cmd_vel は Nav2 構成では launch 側で cmd_vel_nav にリマップし
-    //    velocity_smoother を経由させる。可視化は価値関数が 1 本なので
-    //    value_function も 1 本。plan はスタンドアロンのみ — あちらでは
-    //    `compute_path_to_pose` を誰も呼ばないので、表示用の経路は追従側が
-    //    出さないと画面に 1 本も出ない (Nav2 構成では compute_path_to_pose の
-    //    成功が出すトピックなので立てない)。
+    //    velocity_smoother を経由させる。直接指定されたゴールの表示用経路は
+    //    compute_path_to_pose を経由しないので、追従側から plan に出す。
     let handles = Arc::new(Handles {
         core: Mutex::new(core),
-        latest_pose: Mutex::new(None),
+        latest_pose: PoseSlot::new(
+            node.get_clock(),
+            (params.external_pose_max_age_sec > 0.0)
+                .then(|| Duration::from_secs_f64(params.external_pose_max_age_sec)),
+        ),
         localizer: Mutex::new(localizer),
-        scan_queue: Mutex::new(Vec::new()),
+        scan_queue: Mutex::default(),
         cmd_pub: node.create_publisher::<geometry_msgs::msg::Twist>("cmd_vel".keep_last(1))?,
         est_pub: node
             .create_publisher::<geometry_msgs::msg::PoseStamped>("viola_pose".keep_last(1))?,
@@ -147,8 +166,7 @@ fn main() -> Result<()> {
         } else {
             None
         },
-        plan_pub: params
-            .standalone
+        plan_pub: (params.standalone || subscribe_goal_pose)
             .then(|| -> Result<PlanPub> {
                 Ok(PlanPub {
                     path_pub: node
@@ -167,11 +185,24 @@ fn main() -> Result<()> {
         node.create_subscription::<geometry_msgs::msg::PoseWithCovarianceStamped, _>(
             params.pose_topic.as_str().keep_last(1),
             move |msg: geometry_msgs::msg::PoseWithCovarianceStamped| {
+                let pose = pose_view_from(&msg.pose.pose);
+                if h.latest_pose.requires_fresh_stamp() {
+                    if msg.header.frame_id.as_str() == h.est_frame
+                        && h.latest_pose.set_stamped(
+                            pose,
+                            msg.header.stamp.sec,
+                            msg.header.stamp.nanosec,
+                        )
+                    {
+                        h.publish_est(pose);
+                    }
+                    return;
+                }
                 let p = {
                     let mut l = lock(&h.localizer);
-                    l.set_pose(pose_view_from(&msg.pose.pose));
+                    l.set_pose(pose);
                     let p = l.pose();
-                    *lock(&h.latest_pose) = p;
+                    h.latest_pose.set(p);
                     p
                 };
                 if let Some(p) = p {
@@ -192,7 +223,7 @@ fn main() -> Result<()> {
         Some(node.create_subscription::<nav_msgs::msg::Odometry, _>(
             params.odom_topic.as_str().keep_last(1),
             move |msg: nav_msgs::msg::Odometry| {
-                let est = match *lock(&h.latest_pose) {
+                let est = match h.latest_pose.get() {
                     Some(p) => p,
                     None => return, // シード前は map→odom を定義できない
                 };
@@ -213,26 +244,29 @@ fn main() -> Result<()> {
             params.scan_topic.as_str().best_effort().keep_last(5),
             move |msg: sensor_msgs::msg::LaserScan| {
                 let scan = vi_scan_from(&msg);
-                let est = {
+                let est = if h.latest_pose.requires_fresh_stamp() {
+                    h.latest_pose.get()
+                } else {
                     let mut l = lock(&h.localizer);
-                    l.observe(&scan, map_clear);
+                    l.observe_with_map_clear(&scan, map_clear);
                     let p = l.pose();
                     // 無条件代入: belief はロスト中 None を返すので、latest_pose
                     // ごと消して follow ループを「pose なし」停止経路に乗せる
                     // (external は observe が no-op で Some のまま = 従来どおり)。
-                    *lock(&h.latest_pose) = p;
+                    h.latest_pose.set(p);
                     p
                 };
+                let stamp = (msg.header.frame_id == "base_footprint"
+                    && msg.angle_increment.is_finite() && msg.angle_increment != 0.0
+                    && msg.angle_min.is_finite()
+                    && msg.ranges.iter().any(|r| *r >= msg.range_min && *r <= msg.range_max))
+                    .then(|| i64::from(msg.header.stamp.sec) * 1_000_000_000
+                        + i64::from(msg.header.stamp.nanosec));
+                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, stamp });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }
                 h.publish_belief();
-                let mut q = lock(&h.scan_queue);
-                // 制御ループが止まっていても際限なく溜めない (最新を優先)。
-                if q.len() >= 10 {
-                    q.remove(0);
-                }
-                q.push(scan);
             },
         )?
     };
@@ -272,8 +306,8 @@ fn main() -> Result<()> {
     };
 
     // 6c. 狭域 → 広域のフィードバック (背景の全域掃きスレッド)。
-    //     `global_sweep: false` なら立たない。詳細は node::sweep の doc。
-    node::sweep::spawn(Arc::clone(&handles), &params);
+    //     狭域・広域は制御周期から独立し、それぞれ指定 CPU 配分で反復する。
+    node::sweep::spawn(Arc::clone(&handles), &params)?;
 
     // 6d. アクションサーバの配線材料。
     //
@@ -289,17 +323,14 @@ fn main() -> Result<()> {
         clock: node.get_clock(),
         tuning: FollowTuning {
             period: Duration::from_secs_f64(1.0 / params.control_frequency),
-            refine_budget: Duration::from_millis(params.refine_budget_ms.max(0) as u64),
-            failure_ticks_limit: (params.no_action_timeout_sec.max(0.0)
-                * params.control_frequency)
-                .ceil()
-                .max(1.0) as u32,
             qmdp: params.qmdp,
             sigma_margin: params.sigma_margin_gain > 0.0,
             scan_quality_gate: params.scan_quality_gate,
             active_reloc: params.active_reloc,
             reloc_ticks_limit: (node::boot::RELOC_TIMEOUT_SEC * params.control_frequency).ceil()
                 as u32,
+            lost_creep: params.belief_recovery,
+            scan_max_range: params.belief_max_range.max(0.1),
         },
         retry: RetryTuning {
             limit: params.goal_retry_limit,
@@ -307,21 +338,21 @@ fn main() -> Result<()> {
         },
         prefetch,
         stop_on_failure: params.waypoint_stop_on_failure,
-        pause: Duration::from_secs_f64(params.waypoint_pause_sec.max(0.0)),
-        // ロールアウト固着時のヒント表示用 (safety_radius_penalty [秒/セル],
-        // safety_radius [m])。
-        hint: (params.safety_radius_penalty, params.safety_radius),
+        // ロールアウト固着時のヒント表示用 (map_penalty [秒/セル],
+        // map_penalty_radius [m])。
+        hint: (params.map_penalty, params.map_penalty_radius),
     };
 
     // 6e. アクションサーバ。compute_path_to_pose は常に、follow_path は
-    //     `follow: true` のとき、残り 2 つと /goal_pose 購読は standalone のとき。
+    //     `follow: true` のとき、残り 2 つは standalone のときだけ。
     let _plan_server = servers::plan_server(&node, &wiring)?;
     let _follow_server =
         params.follow.then(|| servers::follow_path_server(&node, &wiring)).transpose()?;
     let _nav_to_pose_server =
         params.standalone.then(|| servers::nav_to_pose_server(&node, &wiring)).transpose()?;
-    let _goal_pose_sub =
-        params.standalone.then(|| servers::goal_pose_sub(&node, &wiring)).transpose()?;
+    let _goal_pose_sub = subscribe_goal_pose
+        .then(|| servers::goal_pose_sub(&node, &wiring))
+        .transpose()?;
     let _follow_waypoints_server = params
         .standalone
         .then(|| servers::follow_waypoints_server(&node, &wiring))

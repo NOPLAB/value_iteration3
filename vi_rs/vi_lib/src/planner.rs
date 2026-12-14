@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use crate::params::MAX_COST;
-use crate::solvers::frontier2d_sparse_compact::CompactSink;
 use crate::value_iterator::ValueIterator;
 
 /// ロールアウト終了理由。
@@ -85,6 +84,8 @@ pub trait PolicyView {
     /// `(ix,iy,it)` の値 (`total_cost`)。範囲外・未到達は `MAX_COST`。solve 途中の
     /// 観測 (value_function 可視化・上界不変条件の検証) が同じビューで値も読めるように
     /// するための口。
+    /// A discarded finite nonterminal policy reads as MAX_COST until repaired;
+    /// its last committed value may still be retained by the backing storage.
     fn value_at(&self, ix: i32, iy: i32, it: i32) -> u64;
     /// 地図原点の姿勢 (可視化グリッド生成用)。既定は単位クォータニオン —
     /// 回転付き地図を扱うビューは override すること (`ValueIterator` は地図から、
@@ -148,6 +149,14 @@ impl PolicyView for ValueIterator {
     fn map_origin_quat(&self) -> crate::msg::Quaternion {
         self.map_origin_quat.clone()
     }
+}
+
+/// コンパクト方策の保存先。ソルバーは列単位で書き、ロールアウトは状態単位で読む。
+pub trait CompactSink {
+    /// 連続 orig 範囲 `[base, base+values.len())` に列の全 θ を書く。
+    fn write_column(&mut self, base: usize, values: &[u64], actions: &[i32]);
+    /// orig セルの `(value, action)` を読む。action < 0 は方策なし。
+    fn read(&self, orig: usize) -> (u64, i32);
 }
 
 /// `solve_compact_mapped` が確定した `CompactSink` を方策ビューとして読む。
@@ -255,7 +264,12 @@ impl PolicyView for CompactPolicy<'_> {
         (a.delta_fw, a.delta_rot)
     }
     fn value_at(&self, ix: i32, iy: i32, it: i32) -> u64 {
-        self.read(ix, iy, it).0
+        let (value, action) = self.read(ix, iy, it);
+        if value > 0 && value < MAX_COST && action < 0 {
+            MAX_COST
+        } else {
+            value
+        }
     }
     fn map_origin_quat(&self) -> crate::msg::Quaternion {
         self.origin_quat.clone()
@@ -283,19 +297,7 @@ pub fn pose_to_cell(vi: &ValueIterator, x: f64, y: f64, yaw_rad: f64) -> (i32, i
 /// `(ix, iy, it)` の最適行動 id。範囲外 / 非 free / final_state / 方策なしは -1。
 /// (vi_node の sweep_thread から移設した読み取り専用ヘルパ。)
 pub fn optimal_action_at(vi: &ValueIterator, ix: i32, iy: i32, it: i32) -> i32 {
-    if ix < 0 || iy < 0 || it < 0 || ix >= vi.cell_num_x || iy >= vi.cell_num_y
-        || it >= vi.cell_num_t
-    {
-        return -1;
-    }
-    let s = &vi.states[vi.to_index(ix, iy, it) as usize];
-    if !s.free || s.final_state {
-        return -1;
-    }
-    match s.optimal_action {
-        Some(ai) => vi.actions[ai].id,
-        None => -1,
-    }
+    vi.action_index(ix, iy, it).map_or(-1, |ai| vi.actions[ai].id)
 }
 
 /// start が方策を持たないセルに落ちた場合に、同一 θ で xy 近傍 (チェビシェフ距離
@@ -493,14 +495,7 @@ pub fn qmdp_decide(vi: &ValueIterator, hyps: &[(crate::bridge::PoseView, f64)]) 
         }
         usable += w;
         for (ai, a) in vi.actions.iter().enumerate() {
-            let q = crate::value_iterator::action_cost_raw(
-                &vi.states,
-                a,
-                s,
-                vi.cell_num_x,
-                vi.cell_num_y,
-                vi.cell_num_t,
-            );
+            let q = vi.action_cost(s, a);
             qb[ai] += w * q as f64;
             if q == MAX_COST {
                 veto[ai] += w;

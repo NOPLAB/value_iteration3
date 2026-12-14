@@ -97,13 +97,15 @@ clean:
 	$(MAKE) -C vi_fpga/driver/uio clean
 	$(MAKE) -C vi_fpga/host clean
 
-# ----- vi_planner (ROS2 Humble + ros2_rust) ---------------------------
+# ----- vi_planner (ROS2 + ros2_rust) ----------------------------------
 
-VI_ROS2_DOCKER_IMG ?= vi_ros2_dev:humble
+VI_ROS_DISTRO ?= humble
+VI_ROS2_DOCKER_IMG ?= vi_ros2_dev:$(VI_ROS_DISTRO)
 VI_COMPARE_ROS1_IMG ?= vi_compare_ros1:noetic
 
 ros2-docker:
-	docker build -t $(VI_ROS2_DOCKER_IMG) vi_rs/vi_planner/docker
+	docker build --build-arg ROS_DISTRO=$(VI_ROS_DISTRO) \
+	  -t $(VI_ROS2_DOCKER_IMG) vi_rs/vi_planner/docker
 
 ros2-shell:
 	docker run --rm -it \
@@ -157,3 +159,52 @@ compare-bench: compare-build
 	VI_ORIG=$(VI_ORIG) bash scripts/compare_bench.sh
 
 .PHONY: compare-build compare-u64 compare-u64-summary compare-strict compare-bench
+
+# ---------- vi_ml (CNN surrogate; needs `cd vi_ml && uv sync` once and a release bench_map) ----------
+
+ML_PY = cd vi_ml && PYTHONUTF8=1 .venv/Scripts/python
+
+ml-test:
+	$(ML_PY) -m pytest -q
+
+ml-data:
+	cd vi_rs && cargo build --release -p vi_bench --bin bench_map
+	$(ML_PY) -m vi_ml.dataset out/train64.npz --n 4000 --size 64
+	$(ML_PY) -m vi_ml.dataset out/maps128.npz --n 600 --size 128 --seed 100000
+
+ml-train:
+	$(ML_PY) -m vi_ml.train out/train64.npz out/maps128.npz --out out/unet.pt
+
+ml-eval:
+	$(ML_PY) -m vi_ml.eval out/train64.npz out/unet.pt
+	$(ML_PY) -m vi_ml.pyramid out/maps128.npz out/unet.pt
+
+ml-train-ddpm:
+	$(ML_PY) -m vi_ml.diffusion train out/train64.npz --out out/ddpm.pt
+
+ml-eval-ddpm:
+	$(ML_PY) -m vi_ml.diffusion eval out/train64.npz out/ddpm.pt --steps 20
+
+ml-train-policy:
+	$(ML_PY) -m vi_ml.policy train out/train64.npz --out out/policy.pt
+
+ml-eval-policy:
+	$(ML_PY) -m vi_ml.policy eval out/train64.npz out/policy.pt
+
+ml-data-256:
+	$(ML_PY) -m vi_ml.dataset out/maps256.npz --n 400 --size 256 --seed 200000
+
+ml-prepare-ms:
+	$(ML_PY) -m vi_ml.multiscale prepare out/ms.npz out/train64.npz out/maps128.npz out/maps256.npz
+
+ml-train-ms:
+	$(ML_PY) -m vi_ml.multiscale train out/ms.npz --out out/ms.pt
+
+ml-eval-ms:
+	$(ML_PY) -m vi_ml.multiscale eval out/maps256.npz out/ms.pt --n 40
+
+# 真値は bench_map --scale 2 --solver frontier2d_sparse_compact --goal-x 152.55 --goal-y 97.55 --dump-value out/tsudanuma_s2.bin
+ml-eval-tsudanuma:
+	$(ML_PY) -m vi_ml.multiscale real ../assets/map_tsudanuma.yaml out/tsudanuma_s2.bin out/ms.pt --scale 2
+
+.PHONY: ml-test ml-data ml-train ml-eval ml-train-ddpm ml-eval-ddpm ml-train-policy ml-eval-policy         ml-data-256 ml-prepare-ms ml-train-ms ml-eval-ms ml-eval-tsudanuma

@@ -15,8 +15,10 @@ use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
 use vi_lib::solvers::U64Solver;
+use vi_lib::{Action, LocalShape};
 
 use vi_planner::core::FollowKind;
+use vi_planner::cpu::CpuShare;
 
 use rclrs::*;
 
@@ -24,12 +26,19 @@ pub struct Params {
     // ── 共有 (価値関数の定義そのもの) ──
     pub solver: String,
     pub theta_cell_num: i64,
-    pub safety_radius: f64,
-    pub safety_radius_penalty: i64,
+    pub map_penalty_radius: f64,
+    pub map_extension_radius: f64,
+    pub map_penalty: i64,
+    /// Scan hit band radius [m], followed by its integer cost strength.
+    pub scan_penalty_radius: f64,
+    pub scan_collision_radius: f64,
+    pub scan_penalty: i64,
     pub goal_margin_radius: f64,
     pub goal_margin_theta_deg: f64,
     pub map_wait_sec: i64,
-    pub action_list: Vec<(String, f64, f64)>,
+    pub costmap_topic: String,
+    pub costmap_multiplier: f64,
+    pub action_list: Vec<Action>,
     pub unknown_as_obstacle: bool,
     /// プランナ内部で地図を何倍に粗くするか (1 = /map のまま)。
     pub map_scale: i64,
@@ -40,9 +49,9 @@ pub struct Params {
     /// RAM sink の上限 [MB]。0 = 空きメモリの半分で自動判定。
     pub compact_ram_limit_mb: i64,
     pub vi_threads: i64,
-    pub goal_tolerance_xy: f64,
-    pub goal_tolerance_deg: f64,
     pub pose_topic: String,
+    /// 外部姿勢の時刻・無更新の上限 [s]。0 は従来の無期限な姿勢入力。
+    pub external_pose_max_age_sec: f64,
     pub global_frame: String,
     /// map→odom TF を配信するか (AMCL の契約の置き換え)。外部 localizer が
     /// map→odom を出す構成 (emcl2/AMCL) では off のまま — 出すのは常に 1 人。
@@ -76,13 +85,23 @@ pub struct Params {
     pub max_rollout_steps: i64,
     pub path_spacing: f64,
     // ── 狭域 (follow_path) ──
-    /// ローカルウィンドウ半径 [m] (本家 ValueIteratorLocal は 1.0 固定)。
+    /// ローカルウィンドウの前後半径 [m] (本家 ValueIteratorLocal は 1.0 固定)。
     pub local_xy_range: f64,
+    /// ローカルウィンドウの横半径 [m]。0 = `local_xy_range` と同じ (等方)。
+    pub local_xy_range_lat: f64,
+    /// ウィンドウ形状 ("square" / "circle" / "ellipse" / "capsule")。
+    pub local_shape: String,
+    /// 前後半軸の倍率上限 (ellipse / capsule のみ)。1.0 で変形なし。
+    pub local_shape_ratio_max: f64,
+    /// 半軸の変化率上限 [m/s]。
+    pub local_shape_slew_per_sec: f64,
     pub follow: bool,
+    pub subscribe_goal_pose: bool,
     pub scan_topic: String,
     pub control_frequency: f64,
-    pub refine_budget_ms: i64,
-    pub no_action_timeout_sec: f64,
+    /// 狭域 worker の CPU スレッド換算配分 (CPU 秒 / 実時間秒)。
+    /// 4.0 = 4 スレッド相当、0.6 = 1 スレッドの 60%。ホストによらず ceil(share) 本を要求。
+    pub local_cpu_share: vi_planner::cpu::LocalCpuShare,
     /// follow 1 tick の判断器 ("greedy" = 本家 decision / "dwa"・"mppi" = 連続行動)。
     pub follow_controller: String,
     /// belief が多峰のとき QMDP (Q(b,a) = Σ w·Q(s,a) の argmin) で行動を選ぶ。
@@ -92,6 +111,15 @@ pub struct Params {
     /// ロスト中に安全停止で待つ代わりに、仮説を判別する地点への多目標 VI を解いて
     /// QMDP で走る (能動的再定位)。判別点を出せる adaptive localizer + 密ソルバ用。
     pub active_reloc: bool,
+    /// 全地図 belief/viterbi に、津田沼誘拐復帰ベンチ (viola_bench, de0b85f) で
+    /// 確定した復帰スタックを**束で**入れる: 全域相関スキャンマッチ
+    /// (global_match) + 距離比例 σ のロスト観測モデル + ロスト中の相関観測
+    /// ゲート + 解除の probation。あわせて follow ループのスキャン反射 creep
+    /// (`ctrl::lost_creep`) が有効になる — ゲートは静止スキャンを読み捨てるので、
+    /// ロスト中に動き続けないと belief が二度と更新されない凍結デッドロックに
+    /// なる (bench の対照実験で実測)。個別の knob にはしない: 値の出どころは
+    /// viola_bench で、詰め直すのも bench。
+    pub belief_recovery: bool,
     /// DWA/MPPI の前方シミュレーション時間 [s]。
     pub dwa_horizon_s: f64,
     /// DWA の致死 penalty しきい値 (PROB_BASE 単位、0 = 無効)。
@@ -102,11 +130,10 @@ pub struct Params {
     pub standalone: bool,
     pub goal_retry_limit: i64,
     pub waypoint_stop_on_failure: bool,
-    pub waypoint_pause_sec: f64,
     // ── 狭域 → 広域のフィードバック (全域掃き) ──
     pub global_sweep: bool,
-    /// 全域掃きに渡す CPU の割合 [%]。
-    pub global_sweep_duty: i64,
+    /// 広域 worker の単一スレッド CPU 配分 (CPU 秒 / 実時間秒、(0, 1])。
+    pub global_cpu_share: CpuShare,
     // ── ウェイポイントの先読み ──
     pub waypoint_prefetch: bool,
     pub waypoint_topic: String,
@@ -153,26 +180,30 @@ pub fn read_params(node: &Node) -> Result<Params> {
         .map_err(|e| anyhow!("declare action_rotation_deg: {e}"))?
         .get()
         .to_vec();
-
-    if names.len() != fws.len() || fws.len() != rots.len() {
-        return Err(anyhow!(
-            "action_names/action_forward_m/action_rotation_deg length mismatch: \
-             names={}, fws={}, rots={}",
-            names.len(),
-            fws.len(),
-            rots.len()
-        ));
-    }
+    let costs: Vec<f64> = node
+        .declare_parameter::<Arc<[f64]>>("action_costs_s")
+        .default_from_iter(vec![1.0; names.len()])
+        .mandatory()
+        .map_err(|e| anyhow!("declare action_costs_s: {e}"))?
+        .get()
+        .to_vec();
+    let action_list = parse_actions(names, fws, rots, costs)?;
 
     let mut params = Params {
         solver: p!("solver", Arc<str>, "frontier2d_sparse".into()).to_string(),
         theta_cell_num: p!("theta_cell_num", i64, 60),
-        safety_radius: p!("safety_radius", f64, 0.2),
-        safety_radius_penalty: p!("safety_radius_penalty", i64, 30),
+        map_penalty_radius: p!("map_penalty_radius", f64, 0.2),
+        map_extension_radius: p!("map_extension_radius", f64, 0.0),
+        map_penalty: p!("map_penalty", i64, 10_000),
+        scan_penalty_radius: p!("scan_penalty_radius", f64, 0.1),
+        scan_collision_radius: p!("scan_collision_radius", f64, 0.2),
+        scan_penalty: p!("scan_penalty", i64, 10_000),
         goal_margin_radius: p!("goal_margin_radius", f64, 0.3),
         goal_margin_theta_deg: p!("goal_margin_theta", f64, 15.0),
         map_wait_sec: p!("map_wait_sec", i64, 30),
-        action_list: names.into_iter().zip(fws).zip(rots).map(|((n, f), r)| (n, f, r)).collect(),
+        costmap_topic: p!("costmap_topic", Arc<str>, "".into()).to_string(),
+        costmap_multiplier: p!("costmap_multiplier", f64, 1.0),
+        action_list,
         unknown_as_obstacle: p!("unknown_as_obstacle", bool, true),
         map_scale: p!("map_scale", i64, 1),
         // "conservative" = 本家 downsample_occupancy (障害物優先)。"optimistic" = ブロック内に free が
@@ -188,9 +219,8 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // どうかは同居プロセスと保存先の速さ次第、つまり運用側にしか分からない。
         compact_ram_limit_mb: p!("compact_ram_limit_mb", i64, 0),
         vi_threads: p!("vi_threads", i64, 0),
-        goal_tolerance_xy: p!("goal_tolerance_xy", f64, 0.25),
-        goal_tolerance_deg: p!("goal_tolerance_deg", f64, 10.0),
         pose_topic: p!("pose_topic", Arc<str>, "mcl_pose".into()).to_string(),
+        external_pose_max_age_sec: p!("external_pose_max_age_sec", f64, 0.0),
         global_frame: p!("global_frame", Arc<str>, "map".into()).to_string(),
         publish_tf: p!("publish_tf", bool, false),
         transform_tolerance: p!("transform_tolerance", f64, 0.5),
@@ -248,14 +278,23 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // 追従が見る・スキャンで補正するウィンドウの半径。広げると 1 tick の
         // refine 対象と compact パッチ (辺 ∝ 2×半径) が大きくなる。
         local_xy_range: p!("local_xy_range", f64, 1.0),
+        // 窓の形。既定 square は本家そのもの (地図軸の矩形)。lat を別に与えれば
+        // 「前後 2m × 左右 1m」のような異方の窓になる。ellipse / capsule は
+        // 走行方向に応じて前後の半軸が伸縮する (面積は一定 — 前に伸びたぶん
+        // 後ろが縮む)。凹形状は入れないこと (LocalShape の doc 参照)。
+        local_xy_range_lat: p!("local_xy_range_lat", f64, 0.0),
+        local_shape: p!("local_shape", Arc<str>, "square".into()).to_string(),
+        local_shape_ratio_max: p!("local_shape_ratio_max", f64, 1.5),
+        local_shape_slew_per_sec: p!("local_shape_slew_per_sec", f64, 1.0),
         // follow_path サーバを立てるか。false は nav2_controller (controller_server) と
         // 組む構成 — 立てると follow_path のサーバが 2 つになるため。false のとき
         // このノードは compute_path_to_pose 専用になる。
         follow: p!("follow", bool, true),
+        subscribe_goal_pose: p!("subscribe_goal_pose", bool, true),
         scan_topic: p!("scan_topic", Arc<str>, "scan".into()).to_string(),
         control_frequency: p!("control_frequency", f64, 10.0),
-        refine_budget_ms: p!("refine_budget_ms", i64, 40),
-        no_action_timeout_sec: p!("no_action_timeout_sec", f64, 3.0),
+        local_cpu_share: vi_planner::cpu::LocalCpuShare::new(p!("local_cpu_share", f64, 0.6))
+            .ok_or_else(|| anyhow!("local_cpu_share must be finite and > 0"))?,
         // follow 1 tick の判断器。"greedy" (既定) は本家 ViNode::decision 準拠の離散
         // 6 行動。"dwa" / "mppi" は同じ価値関数を連続に読む (V̂ 補間 + 軌道サンプリング、
         // core::follow の doc 参照)。指令の速度範囲は行動集合と同じで、候補全滅時は
@@ -272,12 +311,16 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // 多目標 VI のゴールにして QMDP で走る。復帰したら本来のゴールを
         // 解き直して走行に戻る (core::prepare_reloc_goal の doc 参照)。
         active_reloc: p!("active_reloc", bool, false),
+        // 誘拐・追跡破綻からの復帰スタック (束、doc は Params::belief_recovery)。
+        belief_recovery: p!("belief_recovery", bool, false),
         // DWA/MPPI の前方シミュレーション時間。候補数と温度は固定 (node::boot)。
         // 既定 (1.0 s, 7×11) の実測は decide ~30 µs — 10 Hz の 40 ms 予算には遠い。
         dwa_horizon_s: p!("dwa_horizon_s", f64, 1.0),
-        // 軌道途中に margin 帯 (penalty ≥ 2·PROB_BASE) を踏む候補を棄却する。
-        // 0 で無効 (実機で壁を掠める旧挙動に戻る)。
-        dwa_lethal_penalty: p!("dwa_lethal_penalty", f64, 2.0),
+        // 軌道途中に margin 帯を踏む候補を棄却する (2.0 で penalty ≥ 2·PROB_BASE
+        // が致死)。既定 0 = 無効: 障害物の情報源を VI の場一つに保つ (帯をハード
+        // 制約で二重に読むと戸口で候補が全滅し greedy と交代する)。実機で壁を
+        // 掠めるなら 2.0 を試す。
+        dwa_lethal_penalty: p!("dwa_lethal_penalty", f64, 0.0),
         // MPPI のサンプル本数。実測 decide ~0.2 ms。
         mppi_samples: p!("mppi_samples", i64, 256),
 
@@ -294,20 +337,15 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // follow_waypoints: 1 点失敗したら残りを諦めるか。false なら次の点へ進み、
         // 飛ばした番号を result.missed_waypoints で返す (nav2_waypoint_follower と同義)。
         waypoint_stop_on_failure: p!("stop_on_failure", bool, false),
-        // 1 点に着いてから次の点へ向かうまでの待ち (nav2_waypoint_follower の
-        // waypoint_pause_duration [ms] に相当。こちらは秒)。
-        waypoint_pause_sec: p!("waypoint_pause_sec", f64, 0.2),
 
         // 狭域が書いた local_penalty を全域へ伝播させる背景掃き (core::sweep_global)。
         // これを止めると、狭域が「通れない」と判断しても広域の経路は塞がった通路を
-        // 指し続ける (旧挙動)。密ソルバは全域 Gauss–Seidel、compact は sink の
-        // タイル修復で同じことをする (どちらも `core::sweep_global` の入口)。
+        // 指し続ける。密は能動集合、compact はタイル修復を worker へ渡す。
         global_sweep: p!("global_sweep", bool, true),
-        // 掃きに渡す CPU の割合。掃きスレッドは「この割合だけロックを握って掃き、
-        // 残りは手放して待つ」を繰り返す。追従ループは同じ Mutex を try_lock で取り、
-        // 3 tick 続けて取れないとロボットを止めるので、上げるほど伝播は速く、
-        // 追従が譲られる隙間は狭くなる (100 = 掃きっぱなし)。
-        global_sweep_duty: p!("global_sweep_duty", i64, 25),
+        // 広域 worker に渡す CPU の割合。計算は核のロック外で実行する。
+        // 上げるほど伝播は速くなるが、CPU とメモリ帯域の使用量が増える。
+        global_cpu_share: CpuShare::new(p!("global_cpu_share", f64, 0.2))
+            .ok_or_else(|| anyhow!("global_cpu_share must be finite and in (0, 1]"))?,
 
         // 次のウェイポイントの価値関数を、いまの点へ走っている間に解いておく
         // (core::Prefetcher)。巡回では点が変わるたびに solve が丸ごと 1 回走り、その間
@@ -332,8 +370,8 @@ pub fn read_params(node: &Node) -> Result<Params> {
         // から解き終わるまでの間は経路の外が未確定なので、そこへ機体が外れると
         // 解き直しが要る (そのときは場を捨てて最後まで解くので、待ちは合計で
         // 長くなる)。先読み (waypoint_prefetch) と違い追加のメモリは要らず、
-        // 両者は併用できる — 先読みで用意した場は最後まで解いてあるので、
-        // 受け取れた点では関係しない。
+        // 両者は併用できる。compact の先読みが続いていれば、切り替え時の姿勢から
+        // 方策が繋がった時点で、全域の収束を待たずに引き継ぐ。
         early_start: p!("early_start", bool, false),
 
         // 価値関数 (全域スライス・ローカルウィンドウ・belief) の配信間隔。
@@ -356,6 +394,42 @@ pub fn read_params(node: &Node) -> Result<Params> {
     Ok(params)
 }
 
+fn parse_actions(
+    names: Vec<String>,
+    fws: Vec<f64>,
+    rots: Vec<f64>,
+    costs: Vec<f64>,
+) -> Result<Vec<Action>> {
+    if names.len() != fws.len() || names.len() != rots.len() || names.len() != costs.len() {
+        return Err(anyhow!(
+            "action_names/action_forward_m/action_rotation_deg/action_costs_s length mismatch: \
+             names={}, fws={}, rots={}, costs={}",
+            names.len(),
+            fws.len(),
+            rots.len(),
+            costs.len()
+        ));
+    }
+    if names.is_empty() {
+        return Err(anyhow!(
+            "action_names/action_forward_m/action_rotation_deg/action_costs_s are empty"
+        ));
+    }
+    names
+        .into_iter()
+        .zip(fws)
+        .zip(rots)
+        .zip(costs)
+        .enumerate()
+        .map(|(i, (((name, fw), rot), seconds))| {
+            let id = i32::try_from(i).map_err(|_| anyhow!("too many action_names"))?;
+            Action::new(name, fw, rot, id)
+                .with_cost_seconds(seconds)
+                .map_err(|e| anyhow!("action_costs_s[{i}] for action id {id} ({seconds} s): {e}"))
+        })
+        .collect()
+}
+
 /// パラメータの自己整合検査 (vi_node / vi_global_planner と同じ fail-fast)。
 ///
 /// 行動集合も θ 数も `ValueIterator` は実行時に受け取るので、値そのものは launch
@@ -363,6 +437,9 @@ pub fn read_params(node: &Node) -> Result<Params> {
 /// のは、値を変えたいときの邪魔にしかならなかった)。落とすのは、後段のどこかで
 /// 実際に割り算・添字になって壊れるものだけ。
 pub fn validate(p: &Params) -> Result<U64Solver> {
+    if !p.scan_collision_radius.is_finite() || p.scan_collision_radius < 0.0 {
+        return Err(anyhow!("scan_collision_radius must be finite and nonnegative"));
+    }
     if p.map_scale < 1 {
         return Err(anyhow!("map_scale must be >= 1, got {}", p.map_scale));
     }
@@ -376,13 +453,48 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
         ));
     }
     if p.action_list.is_empty() {
-        return Err(anyhow!("action_names/action_forward_m/action_rotation_deg are empty"));
+        return Err(anyhow!(
+            "action_names/action_forward_m/action_rotation_deg/action_costs_s are empty"
+        ));
     }
     if p.control_frequency <= 0.0 {
         return Err(anyhow!("control_frequency must be > 0, got {}", p.control_frequency));
     }
     if p.local_xy_range <= 0.0 {
         return Err(anyhow!("local_xy_range must be > 0, got {}", p.local_xy_range));
+    }
+    if !p.map_penalty_radius.is_finite() || p.map_penalty_radius < 0.0 {
+        return Err(anyhow!("map_penalty_radius must be finite and >= 0"));
+    }
+    if !(0.0..=5.0).contains(&p.map_extension_radius) {
+        return Err(anyhow!("map_extension_radius must be between 0 and 5 m"));
+    }
+    if !(0..=1_000_000_000).contains(&p.map_penalty) {
+        return Err(anyhow!("map_penalty must be an integer in [0, 1000000000]"));
+    }
+    if !p.scan_penalty_radius.is_finite() || p.scan_penalty_radius < 0.0 {
+        return Err(anyhow!("scan_penalty_radius must be finite and >= 0"));
+    }
+    if !(0..=1_000_000_000).contains(&p.scan_penalty) {
+        return Err(anyhow!("scan_penalty must be an integer in [0, 1000000000]"));
+    }
+    if p.local_xy_range_lat < 0.0 {
+        return Err(anyhow!(
+            "local_xy_range_lat must be >= 0 (0 = same as local_xy_range), got {}",
+            p.local_xy_range_lat
+        ));
+    }
+    if LocalShape::from_name(&p.local_shape).is_none() {
+        return Err(anyhow!(
+            "unknown local_shape: {} (expected \"square\", \"circle\", \"ellipse\" or \"capsule\")",
+            p.local_shape
+        ));
+    }
+    if p.local_shape_ratio_max < 1.0 {
+        return Err(anyhow!(
+            "local_shape_ratio_max must be >= 1.0, got {}",
+            p.local_shape_ratio_max
+        ));
     }
     // standalone は navigate_to_pose / follow_waypoints が追従本体を回すので
     // follow を切る組み合わせは成立しない。
@@ -402,8 +514,33 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
             p.localizer
         ));
     }
+    if std::time::Duration::try_from_secs_f64(p.external_pose_max_age_sec).is_err()
+        || (p.external_pose_max_age_sec > 0.0 && (p.localizer != "external" || p.publish_tf))
+    {
+        return Err(anyhow!(
+            "external_pose_max_age_sec must be finite and nonnegative, and a positive \
+             value requires localizer=external and publish_tf=false"
+        ));
+    }
     let solver = U64Solver::from_name(&p.solver)
         .ok_or_else(|| anyhow!("unknown solver: {} (see U64Solver::from_name)", p.solver))?;
+    if p.map_extension_radius > 0.0 {
+        if !matches!(solver, U64Solver::Frontier2DSparseCompact { .. }) {
+            return Err(anyhow!("map_extension_radius requires frontier2d_sparse_compact"));
+        }
+        if p.map_scale > 1 && p.downsample_policy != "conservative" {
+            return Err(anyhow!("map_extension_radius requires conservative downsampling"));
+        }
+        if p.follow_controller != "greedy" || p.scan_collision_radius == 0.0
+            || p.map_clear_from_scan || p.external_pose_max_age_sec <= 0.0
+            || p.localizer != "external" || !p.unknown_as_obstacle
+        {
+            return Err(anyhow!(
+                "map_extension_radius requires greedy, a nonzero scan collision radius, \
+                 stamped external poses, unknown_as_obstacle: true and map_clear_from_scan: false"
+            ));
+        }
+    }
     // 能動的再定位は判別点を出せる推定器 (adaptive) と密経路が要る。ここで
     // 落とさないと、ロストした瞬間に初めて Unsupported が返って原因が読めない。
     if p.active_reloc {
@@ -424,5 +561,65 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
             ));
         }
     }
+    // 復帰スタックは全地図 belief の機構 (global_match / ロスト観測モデル /
+    // probation は WholeMapBeliefConfig にしかない)。他の localizer で黙って
+    // 無効になるより、起動で読める形で落とす。
+    if p.belief_recovery && !matches!(p.localizer.as_str(), "belief" | "viterbi") {
+        return Err(anyhow!(
+            "belief_recovery is the whole-map belief recovery stack, and localizer={} does \
+             not use it. Set localizer: belief (or viterbi), or leave belief_recovery at \
+             false.",
+            p.localizer
+        ));
+    }
     Ok(solver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vi_lib::params::PROB_BASE;
+
+    #[test]
+    fn parses_custom_action_count_and_costs() {
+        let actions = parse_actions(
+            vec!["forward".into(), "turn".into()],
+            vec![0.3, 0.0],
+            vec![0.0, 20.0],
+            vec![1.0, 0.5],
+        )
+        .unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].name, "forward");
+        assert_eq!(actions[0].id, 0);
+        assert_eq!(actions[0].cost, PROB_BASE);
+        assert_eq!(actions[1].id, 1);
+        assert_eq!(actions[1].cost, PROB_BASE / 2);
+        assert_eq!(actions[1].delta_rot, 20.0);
+    }
+
+    #[test]
+    fn rejects_empty_actions_and_mismatched_rows() {
+        let error = parse_actions(vec![], vec![], vec![], vec![]).unwrap_err();
+        assert!(error.to_string().contains("are empty"));
+        for (fws, rots, costs) in [
+            (vec![], vec![0.0], vec![1.0]),
+            (vec![0.3], vec![], vec![1.0]),
+            (vec![0.3], vec![0.0], vec![]),
+        ] {
+            let error = parse_actions(vec!["forward".into()], fws, rots, costs).unwrap_err();
+            assert!(error.to_string().contains("length mismatch"));
+            assert!(error.to_string().contains("action_costs_s"));
+        }
+    }
+
+    #[test]
+    fn reports_invalid_action_cost_row() {
+        for seconds in [f64::NAN, 0.0, -1.0, 0.000_001, 1_000_001.0] {
+            let error = parse_actions(vec!["forward".into()], vec![0.3], vec![0.0], vec![seconds])
+                .unwrap_err();
+            assert!(error.to_string().contains("action_costs_s[0]"));
+            assert!(error.to_string().contains("finite, positive"));
+        }
+    }
 }

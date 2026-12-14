@@ -10,7 +10,24 @@ use crate::msg::{OccupancyGrid, Quaternion};
 use crate::params::{MAX_COST, PROB_BASE, PROB_BASE_BIT, RESOLUTION_T_BIT, RESOLUTION_XY_BIT};
 use crate::state::State;
 use crate::state_transition::StateTransition;
-use crate::solvers::original::SweepWorkerStatus;
+
+/// `ValueIterator` が保持する本家スイープワーカーの進捗。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepWorkerStatus {
+    pub finished: bool,
+    pub sweep_step: i32,
+    pub delta: f64,
+}
+
+impl Default for SweepWorkerStatus {
+    fn default() -> Self {
+        Self {
+            finished: false,
+            sweep_step: 0,
+            delta: MAX_COST as f64,
+        }
+    }
+}
 
 pub struct ValueIterator {
     pub states: Vec<State>,
@@ -265,16 +282,22 @@ impl ValueIterator {
         )
     }
 
-    /// 本家 `valueIteration` (states[idx] を更新)。
-    pub fn value_iteration_at(&mut self, idx: usize) -> u64 {
-        value_iteration_raw(
-            &mut self.states,
+    /// Compute a Bellman update for a live policy without accepting unreached successors.
+    pub fn bellman_update(&self, idx: usize) -> Option<(u64, Option<usize>)> {
+        min_action_cost::<true>(
+            &self.states,
             &self.actions,
             idx,
             self.cell_num_x,
             self.cell_num_y,
             self.cell_num_t,
         )
+    }
+
+    /// Apply the same live-policy update in place for a serial sweep.
+    pub fn value_iteration_at(&mut self, idx: usize) -> u64 {
+        let update = self.bellman_update(idx);
+        apply_bellman_update(&mut self.states[idx], update)
     }
 
     /// 本家 `setGoal`。goal_t を [0,360) に正規化し、final_state を再計算。
@@ -297,21 +320,12 @@ impl ValueIterator {
         let t_res = self.t_resolution;
 
         for s in self.states.iter_mut() {
-            // 距離判定
             let x0 = s.ix as f64 * xy_res + ox;
             let y0 = s.iy as f64 * xy_res + oy;
-            let r0 = (x0 - gx) * (x0 - gx) + (y0 - gy) * (y0 - gy);
-            let x1 = x0 + xy_res;
-            let y1 = y0 + xy_res;
-            let r1 = (x1 - gx) * (x1 - gx) + (y1 - gy) * (y1 - gy);
-            s.final_state = r0 < r2 && r1 < r2 && s.free;
-
-            // 向き判定 (t0/t1 は f64→i32 切り捨て)
-            let t0 = (s.it as f64 * t_res) as i32;
-            let t1 = ((s.it + 1) as f64 * t_res) as i32;
-            let goal_t_2 = if gt > 180 { gt - 360 } else { gt + 360 };
-            let ok = (gt - gm <= t0 && t1 <= gt + gm) || (goal_t_2 - gm <= t0 && t1 <= goal_t_2 + gm);
-            s.final_state = s.final_state && ok;
+            s.final_state = s.free
+                && !s.extended
+                && final_xy(x0, y0, xy_res, gx, gy, r2)
+                && final_t(s.it, t_res, gt, gm);
         }
 
         for s in self.states.iter_mut() {
@@ -344,7 +358,7 @@ impl ValueIterator {
                 });
                 for it in 0..nt {
                     let s = &mut self.states[to_index_raw(ix, iy, it, nx, nt) as usize];
-                    s.final_state = near && s.free;
+                    s.final_state = near && s.free && !s.extended;
                     s.total_cost = if s.final_state { 0 } else { MAX_COST };
                     s.local_penalty = 0;
                     s.optimal_action = None;
@@ -538,6 +552,109 @@ pub(crate) fn compute_theta_transitions(
     out
 }
 
+/// 本家 `setStateValues` の距離判定。セルの左下角 `(x0, y0)` と右上角がともにゴールから
+/// 半径内 (`r2` は半径の 2 乗)。
+pub(crate) fn final_xy(x0: f64, y0: f64, xy_res: f64, gx: f64, gy: f64, r2: f64) -> bool {
+    let r0 = (x0 - gx) * (x0 - gx) + (y0 - gy) * (y0 - gy);
+    let x1 = x0 + xy_res;
+    let y1 = y0 + xy_res;
+    let r1 = (x1 - gx) * (x1 - gx) + (y1 - gy) * (y1 - gy);
+    r0 < r2 && r1 < r2
+}
+
+/// 本家 `setStateValues` の向き判定 (t0/t1 は f64→i32 切り捨て)。`gt` は [0,360)。
+pub(crate) fn final_t(it: i32, t_res: f64, gt: i32, gm: i32) -> bool {
+    let t0 = (it as f64 * t_res) as i32;
+    let t1 = ((it + 1) as f64 * t_res) as i32;
+    let goal_t_2 = if gt > 180 { gt - 360 } else { gt + 360 };
+    (gt - gm <= t0 && t1 <= gt + gm) || (goal_t_2 - gm <= t0 && t1 <= goal_t_2 + gm)
+}
+
+/// ゴール圏から有限手数で確実に到達できる状態が外へ広がるかを保守的に検査する。
+///
+/// 「全ての正確率の遷移先が到達済み」の行動を持つ状態だけをゴールから追加する。
+/// この集合は有限手数でゴール到達を保証するが、確率 1 でいずれ脱出する循環は含まず、
+/// 収束した Bellman 値が有限になる状態の集合とは限らない。
+///
+/// 障害物の無い平面で、セル内の位置 4 通りと 15° おきの向きのすべてについて、
+/// この保証がゴール圏から 2 手ぶん外まで届くかを見る。各遷移は逆引きで 1 回だけ数える。
+pub fn goal_region_spreads(
+    actions: &[Action],
+    xy_resolution: f64,
+    theta_cell_num: i32,
+    goal_margin_radius: f64,
+    goal_margin_theta: i32,
+) -> bool {
+    let mut vi = ValueIterator::new(actions.to_vec(), 1);
+    vi.cell_num_t = theta_cell_num;
+    vi.xy_resolution = xy_resolution;
+    vi.t_resolution = (360 / theta_cell_num) as f64;
+    vi.set_state_transition();
+
+    let (nt, na) = (theta_cell_num, vi.actions.len());
+    // 行き先の θ ごとの逆引き (行動, 元の θ, dix, diy) と、(元の θ, 行動) ごとの行き先の数。
+    let mut rev = vec![Vec::new(); nt as usize];
+    let mut need = vec![0u32; nt as usize * na];
+    for (a, act) in vi.actions.iter().enumerate() {
+        for it in 0..nt {
+            for t in act.state_transitions[it as usize].iter().filter(|t| t.prob > 0) {
+                rev[((t.dit + nt) % nt) as usize].push((a, it, t.dix, t.diy));
+                need[it as usize * na + a] += 1;
+            }
+        }
+    }
+    let reach = vi.actions.iter().flat_map(|a| a.state_transitions.iter().flatten());
+    let reach = reach.map(|t| t.dix.abs().max(t.diy.abs())).max().unwrap_or(0).max(1);
+    let far = (goal_margin_radius / xy_resolution).ceil() as i32 + 2 * reach;
+    let half = far + reach + 1; // 境界の外へ出る行き先が far までを塞がない幅
+    let n = 2 * half + 1;
+    let idx = |ix: i32, iy: i32, it: i32| ((iy * n + ix) * nt + it) as usize;
+    let r2 = goal_margin_radius * goal_margin_radius;
+
+    let spreads_from = |gx: f64, gy: f64, gt: i32| {
+        let mut reached = vec![false; (n * n * nt) as usize];
+        let mut left: Vec<u32> = (0..n * n).flat_map(|_| need.iter().copied()).collect();
+        let mut queue = Vec::new();
+        for iy in 0..n {
+            for ix in 0..n {
+                let (x0, y0) = (ix as f64 * xy_resolution, iy as f64 * xy_resolution);
+                if !final_xy(x0, y0, xy_resolution, gx, gy, r2) {
+                    continue;
+                }
+                for it in (0..nt).filter(|&it| final_t(it, vi.t_resolution, gt, goal_margin_theta)) {
+                    reached[idx(ix, iy, it)] = true;
+                    queue.push((ix, iy, it));
+                }
+            }
+        }
+        while let Some((ix, iy, it)) = queue.pop() {
+            for &(a, pt, dix, diy) in &rev[it as usize] {
+                let (px, py) = (ix - dix, iy - diy);
+                if px < 0 || py < 0 || px >= n || py >= n || reached[idx(px, py, pt)] {
+                    continue;
+                }
+                let l = &mut left[idx(px, py, pt) * na + a];
+                *l -= 1;
+                if *l == 0 {
+                    if (px - half).abs().max((py - half).abs()) >= far {
+                        return true;
+                    }
+                    reached[idx(px, py, pt)] = true;
+                    queue.push((px, py, pt));
+                }
+            }
+        }
+        false
+    };
+
+    let cell = |f: f64| (half as f64 + f) * xy_resolution;
+    (0..360).step_by(15).all(|gt| {
+        [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+            .iter()
+            .all(|&(fx, fy)| spreads_from(cell(fx), cell(fy), gt))
+    })
+}
+
 /// 本家 `actionCost`。★u64 オーバーフロー折り返しを `wrapping_*` で再現。
 /// `dit` は絶対 θ なので `(dit + nt) % nt` で wrap (s.it は足さない)。
 pub(crate) fn action_cost_raw(
@@ -548,7 +665,20 @@ pub(crate) fn action_cost_raw(
     cell_num_y: i32,
     cell_num_t: i32,
 ) -> u64 {
+    action_cost::<false>(states, a, s, cell_num_x, cell_num_y, cell_num_t)
+}
+
+fn action_cost<const REJECT_UNREACHED: bool>(
+    states: &[State],
+    a: &Action,
+    s: &State,
+    cell_num_x: i32,
+    cell_num_y: i32,
+    cell_num_t: i32,
+) -> u64 {
     let mut cost: u64 = 0;
+    let mut live_cost = 0u128;
+    let mut stay = 0u128;
     for tran in &a.state_transitions[s.it as usize] {
         let ix = s.ix + tran.dix;
         if ix < 0 || ix >= cell_num_x {
@@ -560,24 +690,50 @@ pub(crate) fn action_cost_raw(
         }
         let it = (tran.dit + cell_num_t) % cell_num_t;
         let after = &states[to_index_raw(ix, iy, it, cell_num_x, cell_num_t) as usize];
-        if !after.free {
+        if !after.free || (after.extended && !s.extended) {
             return MAX_COST;
         }
-        cost = cost.wrapping_add(
-            after
-                .total_cost
-                .wrapping_add(after.penalty)
-                .wrapping_add(after.local_penalty)
-                .wrapping_mul(tran.prob as u64),
-        );
+        let weight = tran.prob as u64;
+        if REJECT_UNREACHED {
+            let weight = u128::from(weight);
+            if (ix, iy, it) == (s.ix, s.iy, s.it) {
+                stay += weight;
+            } else if after.total_cost >= MAX_COST {
+                return MAX_COST;
+            } else {
+                live_cost += u128::from(after.total_cost) * weight;
+            }
+            live_cost += (u128::from(after.penalty) + u128::from(after.local_penalty)) * weight;
+        } else {
+            cost = cost.wrapping_add(
+                after
+                    .total_cost
+                    .wrapping_add(after.penalty)
+                    .wrapping_add(after.local_penalty)
+                    .wrapping_mul(weight),
+            );
+        }
     }
-    cost >> PROB_BASE_BIT
+    if REJECT_UNREACHED {
+        // Solve V = cost + p(stay)*V. A pure self-loop cannot reach a goal.
+        let base = u128::from(PROB_BASE);
+        if stay >= base {
+            return MAX_COST;
+        }
+        let adjusted = (live_cost + u128::from(a.cost) * base).saturating_sub(base * base);
+        let value = if stay == 0 { adjusted >> PROB_BASE_BIT } else { adjusted / (base - stay) };
+        return u64::try_from(value).unwrap_or(MAX_COST).min(MAX_COST);
+    }
+    // State.penalty already includes the original one-second action cost.
+    // Replace it after averaging; probabilities sum to PROB_BASE, so the
+    // constant shift is exact and the default preserves the original arithmetic.
+    (cost >> PROB_BASE_BIT).wrapping_add(a.cost.wrapping_sub(PROB_BASE))
 }
 
 /// 本家 `valueIteration`。free でない/final_state なら 0 を返し更新しない。
 /// `final_state`/非 `free` セルは `None`。それ以外は **書き込まずに** min over アクションの
 /// `(min_cost, optimal_action)` を返す。u64 高速ソルバの近似版（Tau の非書込閾値判定等）で使う。
-pub(crate) fn min_action_cost(
+pub(crate) fn min_action_cost<const REJECT_UNREACHED: bool>(
     states: &[State],
     actions: &[Action],
     idx: usize,
@@ -592,7 +748,7 @@ pub(crate) fn min_action_cost(
     let mut min_action: Option<usize> = None;
     let s = &states[idx];
     for (ai, a) in actions.iter().enumerate() {
-        let c = action_cost_raw(states, a, s, cell_num_x, cell_num_y, cell_num_t);
+        let c = action_cost::<REJECT_UNREACHED>(states, a, s, cell_num_x, cell_num_y, cell_num_t);
         if c < min_cost {
             min_cost = c;
             min_action = Some(ai);
@@ -609,16 +765,18 @@ pub(crate) fn value_iteration_raw(
     cell_num_y: i32,
     cell_num_t: i32,
 ) -> u64 {
-    let Some((min_cost, min_action)) =
-        min_action_cost(states, actions, idx, cell_num_x, cell_num_y, cell_num_t)
-    else {
+    let update = min_action_cost::<false>(states, actions, idx, cell_num_x, cell_num_y, cell_num_t);
+    apply_bellman_update(&mut states[idx], update)
+}
+
+fn apply_bellman_update(state: &mut State, update: Option<(u64, Option<usize>)>) -> u64 {
+    let Some((cost, action)) = update else {
         return 0;
     };
-    let old = states[idx].total_cost;
-    let delta = (min_cost as i64) - (old as i64);
-    states[idx].total_cost = min_cost;
-    states[idx].optimal_action = min_action;
-    delta.unsigned_abs()
+    let delta = cost.abs_diff(state.total_cost);
+    state.total_cost = cost;
+    state.optimal_action = action;
+    delta
 }
 
 /// 本家 `valueFunctionWriter` / `policyWriter` 相当のプレーンデータ。

@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use vi_lib::bridge::PoseView;
 use vi_lib::msg::LaserScan as ViLaserScan;
 
-use vi_planner::core::{Belief, Localizer, PlannerCore};
+use vi_planner::core::PlannerCore;
 
 use rclrs::*;
 
 use super::follow_loop::FollowTuning;
 use super::msg::ros_grid_from;
+use super::pose::PoseSlot;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Value function visualization
@@ -80,96 +81,50 @@ pub struct PlanPub {
 // Localizer
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// 自己位置推定。3 系統が併存する:
-///   - `External` — pose トピックの素通し (既定)。
-///   - `Windowed` — 窓つきヒストグラム MCL ([`vi_planner::core::GridLocalizer`] /
-///     [`vi_planner::core::AdaptiveLocalizer`])。belief は機体まわりの窓だけに載り、
-///     `AdaptiveLocalizer` は観測が合わなくなると粗い広域レベルへ広げて再定位する
-///     (能動的再定位の判別点 `reloc_targets` を出せるのもこちら)。
-///   - `Belief` — 全地図 belief ([`vi_planner::core::Belief`])。窓もレベル機構も無く、
-///     プランナと同じ格子の上に belief を全域で持つ。
-///
-/// **`PlannerCore` の外に置くこと。** 30 秒級の solve は核の `Mutex` を握りっぱなし
-/// にするが、belief はその間もスキャンコールバックから更新され続けなければならない。
-/// ロック順序は常に localizer → core (入れ子は作らない)。
-pub enum Loc {
-    External(Option<PoseView>),
-    Windowed(Box<dyn Localizer>),
-    Belief(Box<Belief>),
+pub use vi_lib::localize::Estimator as Loc;
+
+pub struct ScanObservation {
+    pub scan: ViLaserScan,
+    pub pose: Option<PoseView>,
+    pub stamp: Option<i64>,
 }
 
-impl Loc {
-    /// 外部姿勢の取り込み。External = そのまま採用、他は手動シード。
-    pub fn set_pose(&mut self, p: PoseView) {
-        match self {
-            Loc::External(o) => *o = Some(p),
-            Loc::Windowed(l) => l.set_pose(p),
-            Loc::Belief(b) => b.seed(p),
+#[derive(Default)]
+pub struct ScanQueue {
+    pending: Vec<ScanObservation>,
+    latest_posed: Option<(ViLaserScan, PoseView)>,
+    latest_stamp: Option<i64>,
+}
+
+impl ScanQueue {
+    pub fn push(&mut self, observation: ScanObservation) {
+        self.latest_stamp = observation.pose.and(observation.stamp);
+        if let Some(pose) = observation.pose {
+            self.latest_posed = Some((observation.scan.clone(), pose));
         }
+        if self.pending.len() >= 10 {
+            self.pending.remove(0);
+        }
+        self.pending.push(observation);
     }
-    pub fn predict(&mut self, v: f64, w_deg: f64, dt: f64) {
-        match self {
-            Loc::External(_) => {}
-            Loc::Windowed(l) => l.predict(v, w_deg, dt),
-            Loc::Belief(b) => b.predict(v, w_deg, dt),
-        }
+
+    pub fn take_pending(&mut self) -> Vec<ScanObservation> {
+        std::mem::take(&mut self.pending)
     }
-    /// `map_clear` = `map_clear_from_scan`。VI 側と同じ反証を belief の free
-    /// マスクにも当ててから補正する (順序が逆だと、開いた先へ質量を動かすのは
-    /// 次の tick になる)。Windowed 側は未対応 — 必要になったら足す。
-    pub fn observe(&mut self, scan: &ViLaserScan, map_clear: bool) {
-        match self {
-            Loc::External(_) => {}
-            Loc::Windowed(l) => l.observe(scan),
-            Loc::Belief(b) => {
-                if map_clear {
-                    b.clear_free_from_scan(scan);
-                }
-                b.observe(scan);
-            }
-        }
+
+    pub fn latest_posed(&self) -> Option<(ViLaserScan, PoseView)> {
+        self.latest_posed.clone()
     }
-    pub fn pose(&self) -> Option<PoseView> {
-        match self {
-            Loc::External(o) => *o,
-            Loc::Windowed(l) => l.pose(),
-            Loc::Belief(b) => b.pose(),
-        }
+
+    pub fn latest_stamp(&self) -> Option<i64> {
+        self.latest_stamp
     }
-    /// 直近の補正の観測一致度 [0,1]。External は常に 1.0 (ゲートが実質無効)。
-    pub fn quality(&self) -> f64 {
-        match self {
-            Loc::External(_) => 1.0,
-            Loc::Windowed(l) => l.quality(),
-            Loc::Belief(b) => b.quality(),
-        }
-    }
-    /// QMDP 用の上位仮説。External は単一仮説なので空 = 呼び出し側は点推定へ退避。
-    pub fn top_cells(&self, k: usize) -> Vec<(PoseView, f64)> {
-        match self {
-            Loc::External(_) => Vec::new(),
-            Loc::Windowed(l) => l.top_cells(k),
-            Loc::Belief(b) => b.top_cells(k),
-        }
-    }
-    /// 能動的再定位 (`active_reloc`) の行き先候補。多峰 belief を持つ推定器
-    /// (窓つき [`vi_planner::core::AdaptiveLocalizer`] と全地図
-    /// [`vi_planner::core::Belief`]) が出す — External は空 = 提案なし。
-    pub fn reloc_targets(&self) -> Vec<(f64, f64)> {
-        match self {
-            Loc::External(_) => Vec::new(),
-            Loc::Windowed(l) => l.reloc_targets(),
-            Loc::Belief(b) => b.reloc_targets(),
-        }
-    }
-    /// 可視化用の belief グリッド。External は belief を持たないので None
-    /// (窓つきは窓ぶんだけ、全地図は VI と同じ格子)。
-    pub fn belief_grid(&self) -> Option<vi_lib::msg::OccupancyGrid> {
-        match self {
-            Loc::External(_) => None,
-            Loc::Windowed(l) => l.belief_grid(),
-            Loc::Belief(b) => b.grid(),
-        }
+
+    pub fn latest_is_fresh(&self, clock: &Clock, observed: Option<i64>) -> bool {
+        let Ok((sec, nsec)) = clock.now().to_sec_nanosec() else { return false };
+        let now = i64::from(sec) * 1_000_000_000 + i64::from(nsec);
+        self.latest_stamp == observed && observed
+            .is_some_and(|stamp| stamp != 0 && (0..=250_000_000).contains(&(now - stamp)))
     }
 }
 
@@ -182,15 +137,15 @@ impl Loc {
 /// closure 用と内側 async 用に二重 clone していた)。
 pub struct Handles {
     pub core: Mutex<PlannerCore>,
-    pub latest_pose: Mutex<Option<PoseView>>,
+    pub latest_pose: PoseSlot,
     /// 自己位置推定 ([`Loc`])。`latest_pose` はこれの出力キャッシュ — 読む側
     /// (follow ループ・plan サーバ) は従来どおり latest_pose だけを見る。
     /// **核の Mutex とは別**: solve 中も scan から更新され続ける必要がある。
     pub localizer: Mutex<Loc>,
-    pub scan_queue: Mutex<Vec<ViLaserScan>>,
+    pub scan_queue: Mutex<ScanQueue>,
     pub cmd_pub: Publisher<geometry_msgs::msg::Twist>,
     pub viz: Option<Viz>,
-    /// 表示専用の経路 (`plan`)。standalone のときだけ Some。
+    /// 直接ゴールやスタンドアロンアクションの表示専用経路 (`plan`)。
     pub plan_pub: Option<PlanPub>,
     /// 推定姿勢の表示用出力 (`viola_pose`)。シードとスキャン補正のたびに出す。
     pub est_pub: Publisher<geometry_msgs::msg::PoseStamped>,
@@ -261,6 +216,7 @@ impl Handles {
             latest_pose: &self.latest_pose,
             localizer: &self.localizer,
             scan_queue: &self.scan_queue,
+            clock: &self.est_clock,
             cmd_pub: &self.cmd_pub,
             plan_pub: if with_plan { self.plan_pub.as_ref() } else { None },
             viz: self.viz.as_ref(),
@@ -274,9 +230,10 @@ impl Handles {
 #[derive(Clone, Copy)]
 pub struct FollowCtx<'a> {
     pub core: &'a Mutex<PlannerCore>,
-    pub latest_pose: &'a Mutex<Option<PoseView>>,
+    pub latest_pose: &'a PoseSlot,
     pub localizer: &'a Mutex<Loc>,
-    pub scan_queue: &'a Mutex<Vec<ViLaserScan>>,
+    pub scan_queue: &'a Mutex<ScanQueue>,
+    pub clock: &'a Clock,
     pub cmd_pub: &'a Publisher<geometry_msgs::msg::Twist>,
     /// 表示専用の経路。None なら出さない (`follow_path` 構成では BT 側の
     /// `compute_path_to_pose` が出すので不要)。
