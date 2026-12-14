@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
 # RSJ paper (NOPLAB/RSJ ch.5) re-measurement on native Linux (pve1ubuntu).
-# Same conditions as RSJ benchmark_results/2026-08-24 (value_iteration3 aa4e7c93, frontier2d_sparse,
-# goals/params identical); only the machine/OS changes (Ueda: "ネイティブのLinuxでやりなおし").
+# These map/goal parameters follow RSJ benchmark_results/2026-08-24.
+# To compare with those timings, also pin the solver to the original source revision.
 #   scaling : bench_map, 10 reps per thread count (solver time only)
 #   anytime : anytime_bench, 1 thread, house and Tsudanuma lite (reference budget 900 s)
 # usage: run_rsj_pve1.sh OUT_DIR [smoke]
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)            # value_iteration3 worktree
-T=${T:-/mnt/workspace/nop/.cache/vi3-rsj-target/release}
-POSTER_MAPS=${POSTER_MAPS:-/mnt/workspace/nop/lab/value_iteration3/vi_compare/results/2026-12_poster/maps}
-HOUSE=${HOUSE:-/mnt/workspace/nop/lab/value_iteration3/vi_compare/results/2026-12_poster/upstream/maps/house.yaml}  # Ueda 2023 house (384x384, 0.05 m)
-OUT=$1; MODE=${2:-measure}
+T=${T:-${CARGO_TARGET_DIR:-$ROOT/vi_rs/target}/release}
+: "${POSTER_MAPS:?set POSTER_MAPS to the directory containing the poster lite/fullext maps}"
+: "${HOUSE:?set HOUSE to the Ueda 2023 house YAML (384x384, 0.05 m)}"
+OUT=${1:?usage: run_rsj_pve1.sh OUT_DIR [smoke]}; MODE=${2:-measure}
+# All relative paths supplied by the caller are relative to the invocation directory.
+for var in T POSTER_MAPS HOUSE OUT; do
+  [[ ${!var} = /* ]] || printf -v "$var" '%s/%s' "$PWD" "${!var}"
+done
+for bin in "$T/bench_map" "$T/anytime_bench"; do
+  [[ -x $bin ]] || { printf 'missing executable: %s\n' "$bin" >&2; exit 1; }
+done
 mkdir -p "$OUT"
 cd "$ROOT"
 
 { date -Is; hostname; lscpu; free -h; uname -a; cat /etc/os-release | head -2
-  bash -lc 'rustc --version; cargo --version'
-  echo "commit $(git rev-parse HEAD) (+ anytime_bench.rs restored from 715cb1a^)"
+  if command -v rustc >/dev/null && command -v cargo >/dev/null; then rustc --version; cargo --version; fi
+  echo "runner_commit=$(git rev-parse HEAD) binary_source_ref=${BENCH_SOURCE_REF:-unknown}"
   sha256sum "$T/bench_map" "$T/anytime_bench" "$POSTER_MAPS"/map_tsudanuma_{lite,fullext}.pgm assets/map_tsudanuma.pgm "${HOUSE%.yaml}.pgm"
   grep -E 'Cpus_allowed_list' /proc/self/status; echo "SLURM_JOB_ID=${SLURM_JOB_ID:-} CPUS=${SLURM_CPUS_PER_TASK:-}"
 } > "$OUT/environment.txt" 2>&1

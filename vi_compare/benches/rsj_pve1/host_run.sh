@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # RSJ ch.5 re-measurement on the bare-metal Proxmox host pve1 (no VM).
 # Self-contained: everything (binaries, maps, results) stays inside this directory.
-# Nothing is installed; cleanup = rm -rf this directory.
-# usage: bash run.sh [smoke]
+# Nothing is installed.
+# usage: bash host_run.sh [smoke]
 set -euo pipefail
 B=$(cd "$(dirname "$0")" && pwd)
 MODE=${1:-measure}
@@ -25,7 +25,7 @@ fi
 { date -Is; hostname; systemd-detect-virt || true; lscpu; lscpu -e=CPU,CORE,MAXMHZ,MINMHZ; free -h; uname -a; head -2 /etc/os-release
   pveversion 2>/dev/null || true
   for g in /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do echo "governor: $(cat $g 2>/dev/null)"; done
-  echo "binaries built on pve1ubuntu from value_iteration3 aa4e7c93 (+ anytime_bench.rs from 715cb1a^), rustc 1.96.0, release profile"
+  echo "binary_source_ref=${BENCH_SOURCE_REF:-unknown}"
   sha256sum "$BM" "$AT" "$M"/*.pgm
   echo "--- VMs/containers running at start"; (qm list 2>/dev/null; pct list 2>/dev/null) || true
 } > "$OUT/environment.txt" 2>&1
