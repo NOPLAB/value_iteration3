@@ -564,16 +564,20 @@ fn compact_terminal_approach_stops_for_a_scan_hit_inside_the_swept_footprint() {
     b.grid.resolution = 0.3;
     b.goal_margin_radius = 0.3;
     b.goal_plan_radius = Some(0.6);
-    b.actions = vec![Action::new("approach", 0.25, 0.0, 0).with_goal_inclusion(5.0)];
+    // Keep reverse and turning actions so the compact solve can converge. A
+    // forward-only field tests solver convergence instead of this scan check.
+    b.actions[0] = Action::new("cruise", 0.8, 0.0, 0).with_goal_exclusion(5.0);
+    b.actions.push(Action::new("approach", 0.25, 0.0, 6).with_goal_inclusion(5.0));
     let mut core = PlannerCore::new(b, cfg_compact());
     let goal = pose(2.45, 2.45, 0.0);
     core.prepare_goal(goal, &AtomicBool::new(false)).expect("plan seeds must exist");
     let outside = pose(2.11, 2.44, 0.0);
     core.set_window(outside);
-    assert!(matches!(core.decide(outside), Decision::Action { id: Some(0), .. }));
+    assert!(matches!(core.decide(outside), Decision::Action { id: Some(6), .. }));
 
     core.observe_scan(&LaserScan { ranges: vec![0.31], ..LaserScan::default() }, outside);
 
+    assert!(!core.scan_collision.overlaps(outside, core.cfg.scan_collision_radius));
     assert_eq!(core.decide_tick(outside), Decision::NoAction);
 }
 
