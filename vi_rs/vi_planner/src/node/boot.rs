@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
 use vi_lib::bridge::{
     downsample_occupancy, downsample_occupancy_optimistic, extend_planning_grid, occupancy_view_to_vi_grid,
@@ -178,27 +178,47 @@ pub fn build_core(
     // 空の場で「収束」して機体はどこからも動けない。作業解像度と行動が決まったここで
     // 確かめ、黙って止まる代わりに理由と必要な半径を出して起動を止める。
     let goal_theta = params.goal_margin_theta_deg as i32;
+    let radius = params.near_goal_action_radius_m;
+    let explicit_near = !params.near_goal_action_list.is_empty();
+    let mut actions = params.action_list.clone();
+    for action in &mut actions {
+        if radius > 0.0
+            && (explicit_near || action.delta_fw.abs() > params.near_goal_action_max_speed_mps)
+        {
+            *action = action.clone().with_goal_exclusion(radius);
+        }
+    }
+    for action in &params.near_goal_action_list {
+        let mut action = action.clone().with_goal_inclusion(radius);
+        action.id = i32::try_from(actions.len()).context("too many actions")?;
+        actions.push(action);
+    }
+    // Only the actions available at the goal can seed outward propagation.
+    let approach_actions: Vec<_> =
+        actions.iter().filter(|a| a.available_at(0.0)).cloned().collect();
     let spreads = |radius: f64| {
         goal_region_spreads(
-            &params.action_list,
+            &approach_actions,
             vi_grid.resolution,
             params.theta_cell_num as i32,
             radius,
             goal_theta,
         )
     };
-    if !spreads(params.goal_margin_radius) {
+    let goal_plan_radius = (params.goal_plan_radius > 0.0).then_some(params.goal_plan_radius);
+    let seed_radius = goal_plan_radius.unwrap_or(params.goal_margin_radius);
+    if !spreads(seed_radius) {
         let step = vi_grid.resolution / 4.0;
         let enough = (1..=16)
-            .map(|k| params.goal_margin_radius + k as f64 * step)
+            .map(|k| seed_radius + k as f64 * step)
             .find(|&radius| spreads(radius))
             .map_or("a much larger value".to_string(), |radius| format!("{radius:.2} m"));
         return Err(anyhow!(
-            "goal_margin_radius {:.2} m (goal_margin_theta {goal_theta} deg) is too small for the \
+            "goal seed radius {:.2} m (goal_margin_theta {goal_theta} deg) is too small for the \
              actions at {:.2} m/cell: no action's outcomes fit inside the goal region, so the \
              value function never spreads from the goal and the robot cannot move. Raise \
-             goal_margin_radius to at least {enough}, or use a finer map_scale.",
-            params.goal_margin_radius,
+             the planning radius to at least {enough}, or use a finer map_scale.",
+            seed_radius,
             vi_grid.resolution,
         ));
     }
@@ -405,15 +425,18 @@ pub fn build_core(
     let start_tolerance_cells = (START_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
     let action_tolerance_cells = (ACTION_TOLERANCE_M / vi_grid.resolution).ceil() as i32;
 
+    let fw_ref_m = actions.iter().map(|action| action.delta_fw.abs()).fold(0.0f64, f64::max)
+        / params.control_frequency;
     let build = BuildParams {
         grid: vi_grid,
         static_costmap,
-        actions: params.action_list.clone(),
+        actions,
         theta_cell_num: params.theta_cell_num as i32,
         map_penalty_radius: params.map_penalty_radius,
         map_penalty: params.map_penalty as f64,
         goal_margin_radius: params.goal_margin_radius,
-        goal_margin_theta: params.goal_margin_theta_deg as i32,
+        goal_plan_radius,
+        goal_margin_theta: params.goal_margin_theta_deg,
         local_xy_range: params.local_xy_range,
         local_shape: LocalShapeConfig {
             // validate() 済みなので必ず解ける。
@@ -426,12 +449,7 @@ pub fn build_core(
             slew_m: params.local_shape_slew_per_sec / params.control_frequency,
             // 「全速で 1 tick 進んだときの変位」= 正規化の基準。行動の delta_fw は
             // 本家の変換で linear.x [m/s] になるので、周期で割ると変位になる。
-            fw_ref_m: params
-                .action_list
-                .iter()
-                .map(|action| action.delta_fw.abs())
-                .fold(0.0f64, f64::max)
-                / params.control_frequency,
+            fw_ref_m,
         },
         patch_slack_cells: PATCH_SLACK_CELLS,
         repair_interior_cells: REPAIR_INTERIOR_CELLS,

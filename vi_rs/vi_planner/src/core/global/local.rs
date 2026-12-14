@@ -103,7 +103,7 @@ impl PlannerCore {
         let x1 = (local.local_ix_max + reach).min(base.cell_num_x - 1);
         let y1 = (local.local_iy_max + reach).min(base.cell_num_y - 1);
         let p0 = self.patch.as_ref().and_then(|p| p.at).unwrap_or((0, 0));
-        let mut vi = geometry(base, x1 - x0 + 1, y1 - y0 + 1);
+        let mut vi = geometry(base, (x1 - x0 + 1, y1 - y0 + 1), (x0, y0));
         for y in y0..=y1 {
             for x in x0..=x1 {
                 for t in 0..base.cell_num_t {

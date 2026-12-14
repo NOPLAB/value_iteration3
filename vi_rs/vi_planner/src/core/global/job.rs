@@ -59,12 +59,20 @@ impl GlobalJob {
 }
 
 /// Copy geometry and transitions, never full-map states or sweep orders.
-pub(super) fn geometry(base: &ValueIterator, nx: i32, ny: i32) -> ValueIterator {
+pub(super) fn geometry(
+    base: &ValueIterator,
+    (nx, ny): (i32, i32),
+    (x0, y0): (i32, i32),
+) -> ValueIterator {
     let mut vi = ValueIterator::new(base.actions.clone(), 1);
     vi.cell_num_x = nx;
     vi.cell_num_y = ny;
     vi.cell_num_t = base.cell_num_t;
     vi.xy_resolution = base.xy_resolution;
     vi.t_resolution = base.t_resolution;
+    vi.map_origin_x = base.map_origin_x + f64::from(x0) * base.xy_resolution;
+    vi.map_origin_y = base.map_origin_y + f64::from(y0) * base.xy_resolution;
+    vi.goal_x = base.goal_x;
+    vi.goal_y = base.goal_y;
     vi
 }

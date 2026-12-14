@@ -54,10 +54,10 @@ fn goal_value_reaches_the_outside_band_but_not_the_rest_of_the_wall() {
         let local = core.local().expect("hydrate the same field for following");
         let vi = &local.base;
         let (x, y, t) = vi_lib::planner::pose_to_cell(vi, at(14).x, at(14).y, 0.0);
-        assert!(action_at(vi, x, y, t).is_some(), "compact={compact}");
+        assert!(action_at(vi, (x, y, t), (x, y)).is_some(), "compact={compact}");
         assert!(!is_final(vi, x, y, t));
         let (x, y, t) = vi_lib::planner::pose_to_cell(vi, at(12).x, at(12).y, 0.0);
-        assert!(action_at(vi, x, y, t).is_none(), "compact={compact}");
+        assert!(action_at(vi, (x, y, t), (x, y)).is_none(), "compact={compact}");
         assert!(matches!(core.decide(at(14)), Decision::Action { .. }));
         let (path, _) = core.plan(at(14), goal, &cancel).expect("roll out from the extension");
         assert_eq!(path.first().map(|p| p.x), Some(at(14).x));
@@ -77,7 +77,7 @@ fn the_outside_band_cannot_connect_two_normal_regions() {
     core.set_window(at(11));
     let vi = &core.local().expect("local value window").base;
     let (x, y, t) = vi_lib::planner::pose_to_cell(vi, at(11).x, at(11).y, 0.0);
-    assert!(action_at(vi, x, y, t).is_none());
+    assert!(action_at(vi, (x, y, t), (x, y)).is_none());
 }
 
 #[test]

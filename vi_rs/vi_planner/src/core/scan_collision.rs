@@ -3,6 +3,7 @@ use std::f64::consts::TAU;
 use vi_lib::bridge::PoseView;
 use vi_lib::ctrl::unicycle_step;
 use vi_lib::msg::LaserScan;
+use vi_lib::planner::PathPose;
 
 use super::INVALID_RANGE_M;
 
@@ -27,6 +28,13 @@ impl ScanCollision {
 
     pub(super) fn overlaps(&self, pose: PoseView, radius: f64) -> bool {
         self.hits.iter().any(|&(x, y)| (x - pose.x).hypot(y - pose.y) <= radius)
+    }
+
+    pub(super) fn blocks_segment(&self, from: PathPose, to: PathPose, radius: f64) -> bool {
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        let along = PoseView { x: from.x, y: from.y, yaw_rad: dy.atan2(dx) };
+        radius > 0.0
+            && (self.overlaps(along, radius) || self.blocks(along, dx.hypot(dy), 0.0, radius))
     }
 
     pub(super) fn blocks(&self, pose: PoseView, fw: f64, rot_deg: f64, radius: f64) -> bool {

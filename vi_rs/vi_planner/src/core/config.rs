@@ -13,7 +13,9 @@ pub struct BuildParams {
     pub map_penalty_radius: f64,
     pub map_penalty: f64,
     pub goal_margin_radius: f64,
-    pub goal_margin_theta: i32,
+    /// Optional separate seed radius; it does not change the radius for arrival.
+    pub goal_plan_radius: Option<f64>,
+    pub goal_margin_theta: f64,
     /// 追従のローカルウィンドウ半径 [m] (本家 `ValueIteratorLocal` は 1.0 固定)。
     /// `local_shape.range_m` と同じ値 — compact パッチの寸法計算が読む。
     pub local_xy_range: f64,
@@ -32,6 +34,14 @@ pub struct BuildParams {
 impl BuildParams {
     pub(super) fn static_penalty(&self, index: usize) -> u64 {
         self.static_costmap.as_ref().map_or(0, |costmap| costmap.extra(index))
+    }
+
+    pub(super) fn planning_radius(&self) -> f64 {
+        self.goal_plan_radius.unwrap_or(self.goal_margin_radius)
+    }
+
+    pub(super) fn planning_theta(&self) -> i32 {
+        self.goal_margin_theta as i32
     }
 }
 
@@ -174,6 +184,15 @@ pub struct SolveStats {
     /// **永続的な印ではない**: 背景の解き切り ([`PlannerCore::sweep_global`]) が
     /// 不動点に達した時点で降りる。降りたあとの場は収束まで解いたものと同じ。
     pub partial: bool,
+}
+
+/// Where the caller needs its published path to end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlanEndpoint {
+    /// Standalone visualization may end anywhere in the safe arrival region.
+    ArrivalRegion,
+    /// `FollowPath` receives only the path and interprets its last pose as the goal.
+    RequestedPose,
 }
 
 /// 1 回の plan の統計 (ログ/Feedback 用)。
