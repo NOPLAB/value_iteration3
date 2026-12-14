@@ -1,0 +1,4 @@
+map: 1963x1334 px, full-res 0.150 m/cell, origin (0.0, 0.0)
+working grid: 1963x1334x60 = 157118520 states  (scale 1, 0.150 m/cell)
+free cells: 162130 (3647.925 m^2)  free states: 9727800  (Ueda 2023 Actual: 165,076 / 9,904,560)
+goal: world (164.17, 125.62) theta 0deg radius 0.30 m -> cell (1094, 837), 28 goal cells
