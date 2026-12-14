@@ -146,14 +146,22 @@ pub(crate) fn build_precomp(
         .collect()
 }
 
-/// 本家 `actionCost` のパディング + 事前計算オフセット版。`col_base` はソースセルの θ=0 列ベース。
-/// `buckets` は `(隣接フラット相対オフセット, prob)`。`hot[n]=[total_cost, pen]`。
-///
-/// 本家との意図的な差分が 1 つ: 隣接が**未確定 (初期値 MAX_COST のまま)** なら折返し計算せず
-/// MAX_COST を返す。本家は (MAX_COST+pen)·prob の u64 折返しゴミを Q として返し、毎 sweep の
-/// 無条件代入で後から自己修正するが、frontier 系の「減少時のみ書く」更新ではその偽低 Q を
-/// ラッチして下流全体を汚染する (実マップで観測)。このクランプにより hot には実数値しか
-/// 書かれず (帰納)、固定点では到達可能セルの argmin 連鎖は実数値のみなので収束値は本家と一致。
+/// Finish a widened Bellman sum without changing the fixed-point rounding or
+/// the replacement of the base action cost. The adjustment encodes a signed
+/// subtraction when the action costs less than one time step.
+#[inline]
+pub(crate) fn finish_action_cost(weighted: u128, cost_adjustment: u64) -> u64 {
+    let mean = u64::try_from(weighted >> PROB_BASE_BIT).unwrap_or(u64::MAX);
+    if cost_adjustment >= u64::MAX - PROB_BASE {
+        mean.saturating_sub(cost_adjustment.wrapping_neg())
+    } else {
+        mean.saturating_add(cost_adjustment)
+    }
+    .min(MAX_COST)
+}
+
+/// Free successors at MAX_COST are upper bounds, not blocked cells. Accumulate
+/// before rounding: even one weighted upper bound can overflow a u64.
 #[inline]
 pub(crate) fn action_cost_pad<H: HotCells + ?Sized>(
     hot: &H,
@@ -161,17 +169,14 @@ pub(crate) fn action_cost_pad<H: HotCells + ?Sized>(
     transitions: &ActionTransitions,
     col_base: i64,
 ) -> u64 {
-    let mut cost: u64 = 0;
+    let mut cost = 0u128;
     for &(off, prob) in &transitions.buckets {
         let n = (col_base + off) as usize; // パディングにより常に有効域
         if !free[n] {
             return MAX_COST;
         }
         let h = hot.get(n);
-        if h[0] == MAX_COST {
-            return MAX_COST; // 未確定隣接: 折返しゴミ Q を作らない
-        }
-        cost = cost.wrapping_add(h[0].wrapping_add(h[1]).wrapping_mul(prob));
+        cost += (u128::from(h[0]) + u128::from(h[1])) * u128::from(prob);
     }
-    (cost >> PROB_BASE_BIT).wrapping_add(transitions.cost_adjustment)
+    finish_action_cost(cost, transitions.cost_adjustment)
 }

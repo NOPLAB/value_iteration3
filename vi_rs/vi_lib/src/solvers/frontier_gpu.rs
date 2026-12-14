@@ -12,8 +12,8 @@
 //!
 //! # 等価性
 //!
-//! カーネル (`frontier_gpu.cu`) は [`super::frontier2d_pad::action_cost_pad`] の
-//! u64 直訳 (2^18 固定小数点・同じ打ち切り・同じ wrapping)。ラウンド内は候補状態の
+//! カーネル (`frontier_gpu.cu`) は [`super::frontier2d_pad::action_cost_pad`] と
+//! 同じ期待値 (2^18 固定小数点・桁あふれなし・同じ丸め)。ラウンド内は候補状態の
 //! 並列 in-place 更新 (chaotic relaxation) で、MAX_COST 起点の単調降下 +
 //! 「1 ラウンド丸ごと無変化で停止」なので、収束値は frontier2d / Reference と
 //! bit-exact (`frontier2d_par_unsafe` と同じ Bertsekas–Tsitsiklis 非同期 VI の議論)。

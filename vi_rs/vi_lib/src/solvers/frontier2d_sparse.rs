@@ -29,7 +29,7 @@ use crate::value_iterator::ValueIterator;
 
 use super::frontier2d_fused::{
     action_cost_fused, final_policy_fused, final_policy_fused_on, write_back_fused,
-    write_back_fused_on, Fused, Geom, UNREACHED,
+    write_back_fused_on, Fused, Geom, BLOCKED_CP,
 };
 use crate::solvers::observe::{
     MaterializeProbe, SolveFlow, SolveObserver, SolveOutcome,
@@ -103,17 +103,17 @@ impl Snapshotter {
                         let iy = iy0 + r;
                         for ix in 0..nx {
                             let col = g.pad_col(ix, iy);
-                            let mut best = UNREACHED;
+                            let mut best = BLOCKED_CP;
                             for it in 0..nt {
                                 let v = cp[(col + it as i64) as usize].load(Ordering::Relaxed);
-                                if v != UNREACHED {
+                                if v != BLOCKED_CP {
                                     let val = v.wrapping_sub(pen[(col + it as i64) as usize]);
-                                    if val < best {
+                                    if val < MAX_COST && val < best {
                                         best = val;
                                     }
                                 }
                             }
-                            chunk[r as usize * nxu + ix as usize] = if best == UNREACHED {
+                            chunk[r as usize * nxu + ix as usize] = if best == BLOCKED_CP {
                                 f32::INFINITY
                             } else {
                                 (best as f64 / PROB_BASE as f64) as f32
@@ -275,7 +275,7 @@ pub fn frontier2d_sparse_solve_observed(
                     }
                     let cp_self = cp_atomic[pad_idx].load(Ordering::Relaxed);
                     let pen_self = pen_ref[pad_idx];
-                    let before = if cp_self == UNREACHED {
+                    let before = if cp_self == BLOCKED_CP {
                         MAX_COST
                     } else {
                         cp_self.wrapping_sub(pen_self)

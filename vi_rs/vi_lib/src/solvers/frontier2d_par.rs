@@ -34,8 +34,7 @@ pub(crate) fn n_threads() -> usize {
 
 /// 1 ラウンド分の並列 compute: `candidates` の各セル全 θ を再評価し、減少したセルの
 /// `(pad_idx, 新値, ix, iy)` を返す (hot 読み取り専用・決定的)。
-/// `action_cost_pad` の未確定隣接クランプにより hot には実数値しか入らないので、
-/// 単調降下 (`<`) だけで偽低値ラッチなしに真の固定点へ到達する。
+/// `action_cost_pad` は期待値を桁あふれなしに計算し、偽低値のラッチを防ぐ。
 fn compute_round(
     m: &Padded,
     candidates: &[(u32, u32)],

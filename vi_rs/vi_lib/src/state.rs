@@ -8,6 +8,10 @@ use crate::params::{MAX_COST, PROB_BASE};
 /// Internal planning-grid marker. It is not an OccupancyGrid wire value.
 pub const MAP_EXTENSION: i8 = i8::MIN;
 
+pub(crate) const fn traversable_occupancy(occupancy: i8) -> bool {
+    matches!(occupancy, 0 | MAP_EXTENSION)
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     pub total_cost: u64,
@@ -49,10 +53,9 @@ impl State {
             extended: false,
         };
 
-        // free_ = (map.data[y*x_num + x] == 0)
         let idx0 = (y * x_num + x) as usize;
         s.extended = map.data[idx0] == MAP_EXTENSION;
-        s.free = map.data[idx0] == 0 || s.extended;
+        s.free = traversable_occupancy(map.data[idx0]);
         if s.extended {
             s.penalty = (margin_penalty * PROB_BASE as f64) as u64 + PROB_BASE;
             return s;

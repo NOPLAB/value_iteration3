@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-# frontier2d_sparse_compact::MmapSink (確定出力のディスク mmap) 用。
+# compact ソルバーの作業配列（匿名 mmap）と MmapSink（確定出力）用。
 memmap2 = { workspace = true }
 # schur_gpu (feature "cuda")。dynamic-loading なのでビルドに CUDA は不要、
 # 実行時に nvcuda/nvrtc を dlopen する。feature off なら依存ごと消える。

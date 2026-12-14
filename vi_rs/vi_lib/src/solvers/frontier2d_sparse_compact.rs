@@ -24,11 +24,13 @@ use crate::msg::OccupancyGrid;
 use crate::params::MAX_COST;
 use crate::state::State;
 
+mod block_costs;
 mod output;
+use block_costs::BlockCosts;
 pub use output::{CompactOutputLayout, CompactOutputSize};
 use crate::value_iterator::{final_t, final_xy, ValueIterator};
 
-use super::frontier2d_fused::{action_cost_fused, CpCells, Geom, UNREACHED};
+use super::frontier2d_fused::{action_cost_fused, CpCells, Geom, BLOCKED_CP};
 use super::frontier2d_pad::ActionTransitions;
 use super::frontier2d_par::n_threads;
 use super::frontier2d_sparse::rot_dilate;
@@ -152,7 +154,7 @@ pub(crate) struct MapSource<'a> {
     nx: i32,
     ny: i32,
     nt: i32,
-    /// (ix,iy) の free（`map.data==0`）。線形 xy 順で 64 セル/語のビットセット。
+    /// (ix,iy) の通常・拡張セルの通行可否。線形 xy 順で 64 セル/語のビットセット。
     free_bits: Vec<u64>,
     map: &'a OccupancyGrid,
     /// (ix,iy) の `penalty`（local_penalty=0）のコードブック索引。値本体は `pen_table`。
@@ -336,7 +338,9 @@ const COUPLE_SAFETY: u64 = 4;
 /// bool 2 B）の 18 B/cell から ~8.4 B/cell へ半減する。ブロック境界は `chunk = BLOCK_ROWS ·
 /// row_stride` で `row_stride % nt == 0` なので列がブロックを跨ぐことはない。
 struct Block {
-    cp: Vec<u64>,
+    /// 確定 cp は `cp ^ BLOCKED_CP`。初期値（自由 MAX_COST または非 free）をゼロにし、匿名マップの未書き込みページを
+    /// 物理メモリに載せずに済む。遷移先の索引と値の精度は変えない。
+    encoded_cp: BlockCosts,
     /// 列 (=`off/nt`) ごとのペナルティ（θ 非依存）。
     pen: Vec<u64>,
     /// 列ごとの eval_ok θ ビットマスク。
@@ -379,11 +383,29 @@ impl CpCells for BlockStore {
     fn get(&self, i: usize) -> u64 {
         let b = i / self.chunk;
         debug_assert!(!self.evicted[b], "read from evicted block {b}");
-        self.blocks[b].as_ref().expect("block not allocated").cp[i - b * self.chunk]
+        let blk = self.blocks[b].as_ref().expect("block not allocated");
+        let offset = i - b * self.chunk;
+        let encoded = blk.encoded_cp.as_slice()[offset];
+        decode_cp(encoded, || blk.pen[offset / self.nt as usize])
     }
     #[inline]
     fn extended(&self, i: usize) -> bool {
         extension_bit(&self.extended_columns, i / self.nt as usize)
+    }
+}
+
+/// Zero is the implicit initial value. Resolve it with the column's metadata
+/// only on the slow path, so untouched free columns still use lazy zero pages.
+#[inline(always)]
+fn decode_cp(encoded: u64, pen: impl FnOnce() -> u64) -> u64 {
+    if encoded != 0 {
+        return encoded ^ BLOCKED_CP;
+    }
+    let pen = pen();
+    if pen == BLOCKED_CP {
+        BLOCKED_CP
+    } else {
+        MAX_COST.wrapping_add(pen)
     }
 }
 
@@ -439,7 +461,7 @@ impl BlockStore {
 
     /// ブロック `b` を `src` から遅延構築する（既に確保済み/退避済みなら no-op）。`Fused::build_direct`
     /// と同一規約: `pen = penalty +ʷ local_penalty`、`cp = pen`（final セル= seed value 0、`0+ʷpen`）
-    /// さもなくば UNREACHED、`eval = free && !final`、構造的 `fin = !eval`。free/pen は θ 非依存
+    /// さもなくば暗黙の初期値（自由 MAX_COST または非 free）、`eval = free && !final`、構造的 `fin = !eval`。free/pen は θ 非依存
     /// なので src への問い合わせは列ごと 1 回で済む（旧実装は per-cell に 60 回引いていた）。
     fn ensure_block(&mut self, b: usize, src: &dyn StateSource) {
         if self.blocks[b].is_some() || self.evicted[b] {
@@ -451,8 +473,9 @@ impl BlockStore {
         let ntu = nt as usize;
         debug_assert_eq!(len % ntu, 0, "ブロックは列境界に揃うはず");
         let ncols = len / ntu;
-        let mut cp = vec![UNREACHED; len];
-        let mut pen = vec![0u64; ncols];
+        let mut cp_storage = BlockCosts::new(len);
+        let encoded_cp = cp_storage.as_mut_slice();
+        let mut pen = vec![BLOCKED_CP; ncols];
         let mut eval = vec![0u64; ncols];
         let mut fin = vec![u64::MAX; ncols]; // パディング/非 eval は構造的 final。
         for c in 0..ncols {
@@ -466,15 +489,15 @@ impl BlockStore {
             }
             let free = src.free(ix, iy);
             let p = src.pen(ix, iy);
-            pen[c] = p;
             if !free {
                 continue; // eval=0 / fin=全1（構造的 final）のまま。
             }
+            pen[c] = p;
             let mut ev = 0u64;
             for it in 0..nt {
                 if src.is_final(ix, iy, it) {
                     // seed: final セルは total_cost=0 → cp = 0 +ʷ p = p。
-                    cp[c * ntu + it as usize] = p;
+                    encoded_cp[c * ntu + it as usize] = p ^ BLOCKED_CP;
                 } else {
                     ev |= 1u64 << it;
                 }
@@ -482,7 +505,7 @@ impl BlockStore {
             eval[c] = ev;
             fin[c] = !ev;
         }
-        self.blocks[b] = Some(Block { cp, pen, eval, fin });
+        self.blocks[b] = Some(Block { encoded_cp: cp_storage, pen, eval, fin });
     }
 
     #[inline(always)]
@@ -556,12 +579,14 @@ impl BlockStore {
         self.blocks.iter().filter(|b| b.is_some()).count()
     }
 
-    /// 常駐ブロックのヒープ実測バイト数（cp + pen + eval + fin）。peak RAM 指標用。
+    /// 確保済みブロックのバッファサイズ（cp + pen + eval + fin）。物理メモリの RSS ではない。
     fn resident_bytes(&self) -> u64 {
         self.blocks
             .iter()
             .flatten()
-            .map(|blk| 8 * (blk.cp.len() + blk.pen.len() + blk.eval.len() + blk.fin.len()) as u64)
+            .map(|blk| {
+                8 * (blk.encoded_cp.len() + blk.pen.len() + blk.eval.len() + blk.fin.len()) as u64
+            })
             .sum()
     }
 
@@ -569,13 +594,14 @@ impl BlockStore {
     fn atomic_view(&mut self, row_bits: u32) -> AtomicCpView<'_> {
         let nb = self.blocks.len();
         let padded_rows = self.n_pad / self.row_stride;
-        let mut cp = Vec::with_capacity(padded_rows);
+        let mut encoded_cp = Vec::with_capacity(padded_rows);
         let mut pen = Vec::with_capacity(nb);
         let mut eval = Vec::with_capacity(nb);
         for b in self.blocks.iter_mut() {
             match b {
                 Some(blk) => {
-                    cp.extend(blk.cp.chunks_exact_mut(self.row_stride).map(|row| {
+                    let rows = blk.encoded_cp.as_mut_slice().chunks_exact_mut(self.row_stride);
+                    encoded_cp.extend(rows.map(|row| {
                         // SAFETY: identical size/alignment; these rows are disjoint and
                         // borrowed exclusively for the lifetime of the atomic view.
                         unsafe {
@@ -586,15 +612,15 @@ impl BlockStore {
                     eval.push(blk.eval.as_slice());
                 }
                 None => {
-                    let rows = (padded_rows - cp.len()).min(BLOCK_ROWS);
-                    cp.extend(std::iter::repeat_n(&[][..], rows));
+                    let rows = (padded_rows - encoded_cp.len()).min(BLOCK_ROWS);
+                    encoded_cp.extend(std::iter::repeat_n(&[][..], rows));
                     pen.push(&[]);
                     eval.push(&[]);
                 }
             }
         }
         AtomicCpView {
-            cp,
+            encoded_cp,
             pen,
             eval,
             extended_columns: &self.extended_columns,
@@ -647,7 +673,7 @@ const _: () = assert!(
 /// 競合書き込みは無い。隣接読みは別列の原子 load（Relaxed）で、G-S は stale read を許容する。よって
 /// `frontier2d_fused` の `&[AtomicU64]` ビューと同じ健全性が成り立つ（固定点は単調降下で一意）。
 struct AtomicCpView<'a> {
-    cp: Vec<&'a [AtomicU64]>,
+    encoded_cp: Vec<&'a [AtomicU64]>,
     /// 列単位（index `off/nt`）のペナルティ配列。
     pen: Vec<&'a [u64]>,
     /// 列単位の eval_ok θ ビットマスク配列。
@@ -671,7 +697,9 @@ impl AtomicCpView<'_> {
 impl CpCells for AtomicCpView<'_> {
     #[inline(always)]
     fn get(&self, i: usize) -> u64 {
-        self.cp[i >> self.row_bits][i & self.col_mask].load(Ordering::Relaxed)
+        let (row, off) = (i >> self.row_bits, i & self.col_mask);
+        let encoded = self.encoded_cp[row][off].load(Ordering::Relaxed);
+        decode_cp(encoded, || self.column_metadata(row, off / self.nt).0)
     }
     #[inline]
     fn extended(&self, i: usize) -> bool {
@@ -733,20 +761,28 @@ fn relax_column_async_masked(
     let col_start = col * g.nt as usize;
     let pad_col = ((row << view.row_bits) + col_start) as i64;
     let (pen_self, eval) = view.column_metadata(row, col);
+    let column = &view.encoded_cp[row][col_start..col_start + g.nt as usize];
+    let value = |cell: &AtomicU64| {
+        let encoded = cell.load(Ordering::Relaxed);
+        if encoded == 0 {
+            MAX_COST
+        } else {
+            (encoded ^ BLOCKED_CP).wrapping_sub(pen_self)
+        }
+    };
+    // eval が空なら、全方位が未到達の障害物か、全方位が同じ値のゴール列。
+    if eval == 0 {
+        let v = value(&column[0]);
+        return (v, v, 0, 0);
+    }
     let eval_mask = eval_mask & eval;
-    let column = &view.cp[row][col_start..col_start + g.nt as usize];
     let goal_distance_squared = g.goal_cells.squared_at(ix, iy);
     let mut ups = 0u64;
     let mut cmask = 0u64;
     let (mut mn, mut mx) = (MAX_COST, MAX_COST);
     let mut first = true;
     for (it, cell) in column.iter().enumerate() {
-        let cp_self = cell.load(Ordering::Relaxed);
-        let cur_v = if cp_self == UNREACHED {
-            MAX_COST
-        } else {
-            cp_self.wrapping_sub(pen_self)
-        };
+        let cur_v = value(cell);
         let eval_this = (eval_mask >> it) & 1 == 1;
         let new_v = if eval_this {
             let mut min_cost = MAX_COST;
@@ -760,7 +796,10 @@ fn relax_column_async_masked(
                 }
             }
             if min_cost < cur_v {
-                cell.store(min_cost.wrapping_add(pen_self), Ordering::Relaxed);
+                cell.store(
+                    min_cost.wrapping_add(pen_self) ^ BLOCKED_CP,
+                    Ordering::Relaxed,
+                );
                 ups += 1;
                 cmask |= 1u64 << it;
                 min_cost
@@ -807,11 +846,15 @@ fn finalize_column(
     for it in 0..nt {
         let pad_idx = (pad_col + it as i64) as usize;
         let cp = store.get(pad_idx);
-        if cp == UNREACHED {
+        if cp == BLOCKED_CP {
             continue; // 未到達: バッファは初期 (MAX_COST, -1) のまま。
         }
         let pen = store.pen(pad_idx);
-        buf_v[it as usize] = cp.wrapping_sub(pen);
+        let value = cp.wrapping_sub(pen);
+        if value == MAX_COST {
+            continue;
+        }
+        buf_v[it as usize] = value;
         if store.eval_ok(pad_idx) {
             let mut min_cost = MAX_COST;
             let mut min_action = -1i32;
@@ -960,7 +1003,7 @@ pub struct CompactStats {
     pub stopped: bool,
     /// final 化された eval_ok セル数。
     pub finalized: u64,
-    /// 到達可能（eval_ok かつ `cp != UNREACHED`）セル数。
+    /// 到達可能（eval_ok かつ `total_cost < MAX_COST`）セル数。
     pub reachable: u64,
     /// 退避後の常駐列数（＝非 final の到達列＝値バンド）のピーク。
     pub peak_resident_cols: u64,
@@ -970,8 +1013,7 @@ pub struct CompactStats {
     pub freed_blocks: u64,
     /// 常駐ブロック数（確保済み・未退避）のピーク。遅延確保＋退避が peak RAM を抑える指標。
     pub peak_resident_blocks: u64,
-    /// 常駐ブロックのヒープ実測バイト数（cp/pen/eval/fin）のピーク。ブロック数と違い
-    /// レイアウト（per-cell/列単位）の違いが数字に出るので、RAM 削減の比較はこちらで行う。
+    /// 波の退避後に残ったブロックのバッファサイズ（cp/pen/eval/fin）のピーク。RSS ではない。
     pub peak_resident_block_bytes: u64,
     /// 総ブロック数。
     pub total_blocks: u64,
@@ -1527,7 +1569,11 @@ fn solve_compact_core(
         }
 
         // T を次バンドへ進め、deferred（live かつ col_min < 新 T）を膨張して再活性。
-        t = t.saturating_add(band);
+        // A stochastic cycle can first become finite well above the current
+        // band because its other outcomes still carry their initial upper bounds.
+        // Skip empty bands rather than spending the iteration budget on them.
+        let next_live = live.iter().map(|&i| col_min[i]).min().unwrap();
+        t = t.saturating_add(band).max(next_live.saturating_add(1));
         let mut react: Vec<(u32, u32)> = Vec::new();
         for &i in &live {
             if col_min[i] < t {
