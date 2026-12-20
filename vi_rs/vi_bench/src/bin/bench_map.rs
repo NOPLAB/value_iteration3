@@ -487,7 +487,7 @@ fn main() -> ExitCode {
                 };
                 let s = run(sink.as_mut());
                 eprintln!(
-                    "  memory: resident_blocks_peak={}/{} ({:.1} MB)  freed_blocks={}  resident_cols_peak={}/{}  map_floor={:.1} MB",
+                    "  memory: resident_blocks_peak={}/{} ({:.1} MB)  freed_blocks={}  resident_cols_peak={}/{}  map_floor={:.1} MB  refinalized_cols={}  restored_blocks={}",
                     s.peak_resident_blocks,
                     s.total_blocks,
                     s.peak_resident_block_bytes as f64 / (1024.0 * 1024.0),
@@ -495,6 +495,8 @@ fn main() -> ExitCode {
                     s.peak_resident_cols,
                     s.reachable_cols,
                     s.map_floor_bytes as f64 / (1024.0 * 1024.0),
+                    s.refinalized,
+                    s.restored_blocks,
                 );
                 compact_sink = Some(sink);
                 U64SolveStats { iters: s.iters, updates: s.updates, converged: s.converged }
