@@ -6,7 +6,13 @@
 //!   （窓内 outcome, 値は `v + 1セル分` 以内）が全て収束済み区間 `< T` に入るため v* 到達済み =
 //!   以後不変 → final 化する。本家ダイナミクスは決定論 (`no_noise_state_transition`) + サブセル
 //!   サンプリングなので outcome は隣接1セル幅のタイトクラスタ＝結合は浅く、`Δ_band` は控えめで
-//!   足りる（parity テストで検証）。
+//!   足りる（parity テストで検証）。ただしこの幅は経験則で、ペナルティ帯のように隣の状態の値が
+//!   バンド幅より大きく離れる場所では、final 化のあとで依存先の値が下がることがある。そこで
+//!   final 化は**暫定**として扱う: final 列も近傍が変化したら再評価し、値が下がったら final 化を
+//!   取り消して解き直す（`FinalRepair`）。窓のブロックが退避済みなら、確定値が残っている sink から
+//!   ブロックを復元して読む。これで収束時には全列が相互に Bellman 整合 = 一意固定点になり、
+//!   バンド幅や退避の有無に依らず本家と bit-exact になる。バンド幅は正しさではなく、解き直しと
+//!   復元の頻度（= 計算時間とメモリ）だけを左右する。
 //! - **メモリ = ブロックタイル + 値バンド + 遅延確保 + 退避**: パディング済みグリッドを行ブロックに
 //!   分割。ブロックは frontier 到達時に states から**遅延確保**し、interior-final（自±halo が全
 //!   final）になったら cp/pen/eval を**退避（解放）**。常駐ブロック ∝ 等高線×バンド（総面積でない）。
@@ -354,8 +360,8 @@ struct Block {
 /// パディング済みフラット座標（`Geom`、`cp[it + (ix+mx)·nt + (iy+my)·row_stride]`）を
 /// `chunk = BLOCK_ROWS·row_stride` ごとの行ブロックへ分割。`blocks[b]` は frontier 到達時に
 /// `ensure_block` で states から遅延構築し、周囲まで確定したら `evict_completed_near` で `None` に
-/// 落として解放する。ブロック単位 metadata（`n_eval`/`n_final`/`evicted`）は確保/退避をまたいで
-/// 残すため並列 Vec で保持する。gather は flat 索引を `(block, offset)` に分解して読む。
+/// 落として解放する（あとで近傍の再評価に要れば sink の確定値から復元する）。ブロック単位
+/// metadata（`n_eval`/`n_final`/`evicted`）は確保/退避をまたいで残すため並列 Vec で保持する。gather は flat 索引を `(block, offset)` に分解して読む。
 pub(crate) struct BlockStore {
     blocks: Vec<Option<Block>>,
     extended_columns: Vec<u64>,
@@ -365,6 +371,8 @@ pub(crate) struct BlockStore {
     n_final: Vec<usize>,
     /// 退避済みフラグ（退避後も全 final 判定に使うため残す）。
     evicted: Vec<bool>,
+    /// 退避後に復元したブロック（波末に退避候補へ戻すため、core が取り出す）。
+    restored: Vec<usize>,
     chunk: usize,
     n_pad: usize,
     // 遅延構築の座標復元用。
@@ -446,6 +454,7 @@ impl BlockStore {
             extended_columns,
             n_final: vec![0; nblk],
             evicted: vec![false; nblk],
+            restored: Vec::new(),
             n_eval,
             chunk,
             n_pad,
@@ -459,14 +468,17 @@ impl BlockStore {
         }
     }
 
-    /// ブロック `b` を `src` から遅延構築する（既に確保済み/退避済みなら no-op）。`Fused::build_direct`
+    /// ブロック `b` を `src` から遅延構築する（確保済みなら no-op）。退避済みのブロックは、
+    /// 全 eval_ok セルが final 化済みで確定値が `sink` に残っているので、そこから cp を復元する
+    /// （final 列を再評価するとき、退避済みの近傍を読めるようにする）。`Fused::build_direct`
     /// と同一規約: `pen = penalty +ʷ local_penalty`、`cp = pen`（final セル= seed value 0、`0+ʷpen`）
     /// さもなくば暗黙の初期値（自由 MAX_COST または非 free）、`eval = free && !final`、構造的 `fin = !eval`。free/pen は θ 非依存
     /// なので src への問い合わせは列ごと 1 回で済む（旧実装は per-cell に 60 回引いていた）。
-    fn ensure_block(&mut self, b: usize, src: &dyn StateSource) {
-        if self.blocks[b].is_some() || self.evicted[b] {
+    fn ensure_block(&mut self, b: usize, src: &dyn StateSource, sink: &dyn CompactSink) {
+        if self.blocks[b].is_some() {
             return;
         }
+        let restore = self.evicted[b];
         let start = b * self.chunk;
         let len = self.chunk.min(self.n_pad - start);
         let (nt, nx, ny, mx, my) = (self.nt, self.nx, self.ny, self.mx, self.my);
@@ -500,12 +512,23 @@ impl BlockStore {
                     encoded_cp[c * ntu + it as usize] = p ^ BLOCKED_CP;
                 } else {
                     ev |= 1u64 << it;
+                    if restore {
+                        let (v, _) = sink.read(orig_index(ix, iy, it, nx, nt));
+                        if v != MAX_COST {
+                            encoded_cp[c * ntu + it as usize] = v.wrapping_add(p) ^ BLOCKED_CP;
+                        }
+                    }
                 }
             }
             eval[c] = ev;
-            fin[c] = !ev;
+            // 退避は「全 eval_ok セルが final」のブロックだけなので、復元時は全 final に戻す。
+            fin[c] = if restore { u64::MAX } else { !ev };
         }
         self.blocks[b] = Some(Block { encoded_cp: cp_storage, pen, eval, fin });
+        if restore {
+            self.evicted[b] = false;
+            self.restored.push(b);
+        }
     }
 
     #[inline(always)]
@@ -524,8 +547,9 @@ impl BlockStore {
         (blk.eval[off / ntu] >> (off % ntu)) & 1 == 1
     }
 
+    /// セル `i` を final 化する。新たに final 化した eval_ok セルなら true。
     #[inline(always)]
-    fn set_final(&mut self, i: usize) {
+    fn set_final(&mut self, i: usize) -> bool {
         let b = i / self.chunk;
         let off = i - b * self.chunk;
         let ntu = self.nt as usize;
@@ -535,8 +559,23 @@ impl BlockStore {
             blk.fin[c] |= 1u64 << bit;
             if (blk.eval[c] >> bit) & 1 == 1 {
                 self.n_final[b] += 1;
+                return true;
             }
         }
+        false
+    }
+
+    /// 列（θ=0 のパディング索引 `pad_col`）の final 化を取り消し、取り消した eval_ok セル数を返す。
+    /// final 化のあとで値が下がった列を解き直すときに呼ぶ。ブロックの「全 final」判定からも外れる
+    /// ので、解き直しが終わるまでそのブロックと halo は退避されない。
+    fn clear_final_column(&mut self, pad_col: usize) -> u64 {
+        let b = pad_col / self.chunk;
+        let c = (pad_col - b * self.chunk) / self.nt as usize;
+        let blk = self.blocks[b].as_mut().expect("block not allocated");
+        let cleared = (blk.fin[c] & blk.eval[c]).count_ones();
+        blk.fin[c] &= !blk.eval[c];
+        self.n_final[b] -= cleared as usize;
+        u64::from(cleared)
     }
 
     /// ブロック `b` の eval_ok セルが全て final 化済みか（退避済みも「全 final」のまま）。
@@ -728,15 +767,21 @@ fn couple_margin(g: &Geom, max_pen: u64) -> u64 {
 }
 
 /// 列 (ix,iy) の窓（±my 行）に重なる行ブロックを全て確保する。relax/finalize で近傍 gather する前に
-/// 呼び、退避済み以外の窓ブロックを常駐させる（退避済みは interior-final なので読まれない）。
-fn ensure_window(store: &mut BlockStore, ix: i32, iy: i32, src: &dyn StateSource) {
+/// 呼び、窓ブロックを常駐させる（退避済みのブロックは sink から復元する）。
+fn ensure_window(
+    store: &mut BlockStore,
+    ix: i32,
+    iy: i32,
+    src: &dyn StateSource,
+    sink: &dyn CompactSink,
+) {
     let _ = ix; // 行ブロックは全 x を含むので x 窓はブロック境界を跨がない。
     let nb = store.nblocks();
     // 列のセルはパディング行 iy+my、窓は ±my → パディング行 [iy, iy+2my]、ブロック = 行/BLOCK_ROWS。
     let b_lo = iy as usize / BLOCK_ROWS;
     let b_hi = (((iy + 2 * store.my) as usize) / BLOCK_ROWS).min(nb - 1);
     for b in b_lo..=b_hi {
-        store.ensure_block(b, src);
+        store.ensure_block(b, src, sink);
     }
 }
 
@@ -820,7 +865,8 @@ fn relax_column_async_masked(
 }
 
 /// 列 (ix,iy) を final 化する。到達済みセルの (value, policy) を出力配列へ確定保存し（退避後に
-/// 近傍が無く再計算できないため必須）、eval_ok セルを final 化してその数を返す。policy 算出時は
+/// 近傍が無く再計算できないため必須）、eval_ok セルを final 化して、新たに final 化した数を返す。
+/// final 済みの列に呼ぶと、現在の値と近傍から (value, policy) を書き直す（数は 0）。policy 算出時は
 /// 近傍ブロックがまだ常駐（退避は finalize の後）。`out_*` は orig 索引 `it + ix·nt + iy·nt·nx`。
 fn finalize_column(
     store: &mut BlockStore,
@@ -830,7 +876,7 @@ fn finalize_column(
     src: &dyn StateSource,
     sink: &mut dyn CompactSink,
 ) -> u64 {
-    ensure_window(store, ix, iy, src);
+    ensure_window(store, ix, iy, src, &*sink);
     let pad_col = g.pad_col(ix, iy);
     let (nt, nx) = (g.nt, g.nx);
     let ntu = nt as usize;
@@ -861,8 +907,9 @@ fn finalize_column(
                 }
             }
             buf_a[it as usize] = min_action;
-            store.set_final(pad_idx);
-            cnt += 1;
+            if store.set_final(pad_idx) {
+                cnt += 1;
+            }
         }
         // 非 eval（ゴール）: action は -1（None）、value はピン留め値。
     }
@@ -989,12 +1036,16 @@ pub struct CompactStats {
     pub cancelled: bool,
     /// `converged == false` のもう 1 つの内訳: observer の `Stop` が打ち切ったなら true
     /// （observed 系入口を使ったときだけ立つ）。**`cancelled` と違い
-    /// `sink` はそのまま使える** — 書いてあるのは finalize 済みの列だけで、それらは
-    /// 定義から v* 到達済み＝収束解と bit-exact に同じ値。未 finalize の列が
-    /// `(MAX_COST, -1)` のまま残っているだけ。
+    /// `sink` はそのまま使える** — 書いてあるのは finalize 済みの列だけで、未 finalize の列が
+    /// `(MAX_COST, -1)` のまま残っているだけ。finalize 済みの列の値は収束解の上界で、ほとんどは
+    /// 収束解と同じ値だが、ペナルティ帯では最後まで解くと下がることがある（final 化は暫定）。
     pub stopped: bool,
     /// final 化された eval_ok セル数。
     pub finalized: u64,
+    /// final 化を取り消して解き直した列の延べ数（final 化のあとで値が下がった回数）。
+    pub refinalized: u64,
+    /// 退避したあとで近傍の再評価に要り、sink の確定値から復元したブロックの延べ数。
+    pub restored_blocks: u64,
     /// 到達可能（eval_ok かつ `total_cost < MAX_COST`）セル数。
     pub reachable: u64,
     /// 退避後の常駐列数（＝非 final の到達列＝値バンド）のピーク。
@@ -1011,6 +1062,20 @@ pub struct CompactStats {
     pub total_blocks: u64,
     /// 源（MapSource）の常駐ヒープバイト数 = O(nx·ny) メモリ床。SliceSource 経路は 0。
     pub map_floor_bytes: u64,
+}
+
+/// final 化を暫定として扱うための記録。final 済みの列が再評価された結果をここに集める。
+struct FinalRepair {
+    /// 再評価されたが値は変わらなかった final 列（波末に方策を書き直す）。`listed` で重複を防ぐ。
+    refresh: Vec<usize>,
+    listed: Vec<bool>,
+    refinalized: u64,
+}
+
+impl FinalRepair {
+    fn new(ncol: usize) -> Self {
+        Self { refresh: Vec::new(), listed: vec![false; ncol], refinalized: 0 }
+    }
 }
 
 /// 波内バンドを**並列非同期 Gauss–Seidel × θ マスク疎評価**で収束させる
@@ -1035,6 +1100,7 @@ fn converge_band_async(
     row_bits: u32,
     transitions: &[Vec<ActionTransitions>],
     src: &dyn StateSource,
+    sink: &dyn CompactSink,
     nthreads: usize,
     nx: i32,
     dx: u32,
@@ -1046,11 +1112,13 @@ fn converge_band_async(
     frontier: &mut Vec<(u32, u32)>,
     col_min: &mut [u64],
     col_max: &mut [u64],
-    col_final: &[bool],
+    col_final: &mut [bool],
     reached: &mut [bool],
     live: &mut Vec<usize>,
     iters: &mut u32,
     total_updates: &mut u64,
+    finalized: &mut u64,
+    repair: &mut FinalRepair,
     mask: &mut [u64],
     mw: usize,
     mt: i32,
@@ -1058,7 +1126,6 @@ fn converge_band_async(
 ) -> bool {
     // 並列 compute がワーカーから返す 1 列分の結果 `(列index i, mn, mx, ups, 変化θマスク)`。
     type ColEval = (usize, u64, u64, u64, u64);
-    let cidx = |ix: i32, iy: i32| (iy * nx + ix) as usize;
     let (mx, my, nt) = (g.mx, g.my, g.nt);
     let midx = |ix: i32, iy: i32| (ix + mx) as usize + (iy + my) as usize * mw;
     // 前ラウンドにマスクを立てたセル（次ラウンド冒頭でゼロ化する。波末でも掃除）。
@@ -1070,7 +1137,7 @@ fn converge_band_async(
         }
         // ① 直列: frontier 全列の窓ブロックを確保（並列 compute 中は確保/退避できないため）。
         for &(ixu, iyu) in frontier.iter() {
-            ensure_window(store, ixu as i32, iyu as i32, src);
+            ensure_window(store, ixu as i32, iyu as i32, src, sink);
         }
         // ② 並列 async G-S × θ疎評価。各列は 1 チャンク = 1 スレッドが排他担当（単一書き手）。
         //    戻り値は評価した列の `(i, mn, mx, ups, cmask)`。view/mask は本スコープ中 store を
@@ -1091,9 +1158,6 @@ fn converge_band_async(
                             for &(ixu, iyu) in part {
                                 let (ix, iy) = (ixu as i32, iyu as i32);
                                 let i = (iy * nx + ix) as usize;
-                                if col_final[i] {
-                                    continue;
-                                }
                                 // θ マスク gather: 窓 (±mx,±my) の前ラウンド変化マスクを OR。
                                 let eval_mask = if first {
                                     full_mask // 波初回はマスク未育成 → 全 θ（保守的）。
@@ -1137,6 +1201,20 @@ fn converge_band_async(
                     live.push(i);
                 }
                 *total_updates += ups;
+                if col_final[i] {
+                    if cmask != 0 {
+                        // final 化のあとで値が下がった: 確定を取り消して live に戻し、解き直す。
+                        col_final[i] = false;
+                        live.push(i);
+                        let pad_col = g.pad_col((i % nx as usize) as i32, (i / nx as usize) as i32);
+                        *finalized -= store.clear_final_column(pad_col as usize);
+                        repair.refinalized += 1;
+                    } else if !repair.listed[i] {
+                        // 値は不変でも近傍が変わったので、波末に方策を書き直す。
+                        repair.listed[i] = true;
+                        repair.refresh.push(i);
+                    }
+                }
                 // in-band 変化のみ伝播（バンド外＝高値は in-band を下げられない＝正コスト SSP）。
                 if cmask != 0 && mn != MAX_COST && mn < t {
                     any = true;
@@ -1155,11 +1233,8 @@ fn converge_band_async(
         if !any {
             break true;
         }
-        *frontier = dilator
-            .dilate(&prev_cells, dx, dy)
-            .into_iter()
-            .filter(|&(ixu, iyu)| !col_final[cidx(ixu as i32, iyu as i32)])
-            .collect();
+        // final 済みの列も外さない: 依存先があとで下がっていたら値を直す。
+        *frontier = dilator.dilate(&prev_cells, dx, dy);
     };
     // 波末: 残った変化マスクをゼロ化して次の波に持ち越さない（収束時はほぼ空、max_iter 時も掃除）。
     for &(x, y) in &prev_cells {
@@ -1211,8 +1286,9 @@ fn solve_compact_into_nthreads(
 }
 
 /// compact の境界プローブ: finalize 済み sink を [`CompactPolicy`] として観測する。
-/// finalize は値の昇順に進むので、見える列は最後まで解いたときと bit-exact に同じ
-/// (`Partiality::ExactPrefix`)。`iters` は境界呼び出し回数 (バンド finalize 回数)。
+/// finalize は値の昇順に進む (`Partiality::ExactPrefix`)。見える列の値は収束解の上界で、
+/// ほとんどは最後まで解いたときと同じだが、ペナルティ帯ではあとで下がることがある。
+/// `iters` は境界呼び出し回数 (バンド finalize 回数)。
 /// `updates` は core が境界へ運ばないため 0 (best effort)。
 struct CompactProbe<'a> {
     policy: CompactPolicy<'a>,
@@ -1311,8 +1387,8 @@ pub fn solve_compact_observed(
 /// 組み、出力は `sink` に確定する (write_back なし)。`cancel` (外部プリエンプトフラグ、
 /// バンド内ラウンド境界で観測) はそのまま生かし、observer の `Cancel` はバンド finalize
 /// 境界で `cancelled=true` に写す。observer の `Stop` で打ち切った sink はそのまま使える
-/// (finalize は値の昇順に進み、確定列は v* 到達済みで bit-exact — 未確定列は
-/// `(MAX_COST, -1)` のまま)。
+/// (finalize は値の昇順に進む。確定列の値は収束解の上界で、ペナルティ帯を除けば収束解と
+/// 同じ — 未確定列は `(MAX_COST, -1)` のまま)。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_compact_mapped_observed(
     actions: Vec<Action>,
@@ -1461,7 +1537,10 @@ fn solve_compact_core(
     let ncol = (nx * ny) as usize;
     let cidx = |ix: i32, iy: i32| (iy * nx + ix) as usize;
 
-    let halo_blocks = (g.my as usize).div_ceil(BLOCK_ROWS);
+    // 退避の halo は 2·my 行ぶん取る。live 列の窓（±my 行）に入る final 列は毎波再評価されるので、
+    // その列の窓（さらに ±my 行）まで常駐させておけば、復元が要るのは final 化の取り消しが
+    // 連鎖したときだけになる。
+    let halo_blocks = (2 * g.my as usize).div_ceil(BLOCK_ROWS);
 
     // θ マスク疎評価（並列 async 経路のみ）。変化 θ ビットマスク (u64) の padding 付き 2D 配列。
     // O(ncol) u64（cp の 1/nt）で、compact が常駐させる col_* 配列と同オーダー。`mt` は θ 円環膨張半径。
@@ -1477,6 +1556,7 @@ fn solve_compact_core(
     let mut peak_resident_blocks = 0u64;
     let mut peak_resident_block_bytes = 0u64;
     let mut freed_blocks = 0u64;
+    let mut restored_blocks = 0u64;
 
     // 初期フロンティア（ゴール列を依存窓で膨張）。seed は src.for_each_seed（ゴール局所）から作る。
     let mut dilator = Frontier2D::new(nx as u32, ny as u32);
@@ -1497,6 +1577,7 @@ fn solve_compact_core(
     let mut col_min = vec![MAX_COST; ncol];
     let mut col_max = vec![MAX_COST; ncol];
     let mut col_final = vec![false; ncol];
+    let mut repair = FinalRepair::new(ncol);
     let mut reached = vec![false; ncol];
     let mut live: Vec<usize> = Vec::new();
     src.for_each_seed(&mut |ix, iy, _it| {
@@ -1516,9 +1597,10 @@ fn solve_compact_core(
         //    async G-S × θマスク疎評価（nthreads==1 は単一ワーカー）。max_iter 到達なら
         //    'outer を false で抜ける。 ──
         let band_ok = converge_band_async(
-            &mut store, g, row_bits, &transitions, src, nthreads, nx, dx, dy, t, max_iter, cancel, &mut dilator,
-            &mut frontier, &mut col_min, &mut col_max, &col_final, &mut reached, &mut live,
-            &mut iters, &mut total_updates, &mut mask, mw, mt, full_mask,
+            &mut store, g, row_bits, &transitions, src, &*sink, nthreads, nx, dx, dy, t, max_iter,
+            cancel, &mut dilator, &mut frontier, &mut col_min, &mut col_max, &mut col_final,
+            &mut reached, &mut live, &mut iters, &mut total_updates, &mut finalized, &mut repair,
+            &mut mask, mw, mt, full_mask,
         );
         if !band_ok {
             break 'outer false;
@@ -1539,7 +1621,20 @@ fn solve_compact_core(
             }
         }
         live.retain(|&i| !col_final[i]);
+        // この波で再評価されたが値が変わらなかった final 列は、近傍の変化で方策だけ変わり得るので
+        // (value, policy) を書き直す。退避より前に行う（近傍ブロックがまだ常駐している）。
+        for i in repair.refresh.drain(..) {
+            repair.listed[i] = false;
+            if col_final[i] {
+                let ix = (i % nx as usize) as i32;
+                let iy = (i / nx as usize) as i32;
+                finalize_column(&mut store, g, ix, iy, src, sink);
+            }
+        }
 
+        // 復元したブロックも退避候補に戻す（周囲まで確定し直していれば再び解放される）。
+        restored_blocks += store.restored.len() as u64;
+        touched_blocks.append(&mut store.restored);
         freed_blocks += store.evict_completed_near(&mut touched_blocks, halo_blocks);
 
         peak_resident_blocks = peak_resident_blocks.max(store.resident_blocks() as u64);
@@ -1574,11 +1669,7 @@ fn solve_compact_core(
                 react.push((ix, iy));
             }
         }
-        frontier = dilator
-            .dilate(&react, dx, dy)
-            .into_iter()
-            .filter(|&(ixu, iyu)| !col_final[cidx(ixu as i32, iyu as i32)])
-            .collect();
+        frontier = dilator.dilate(&react, dx, dy);
     };
 
     let total_blocks = store.nblocks() as u64;
@@ -1595,6 +1686,8 @@ fn solve_compact_core(
         cancelled: !converged && !stopped && cancel.load(Ordering::Relaxed),
         stopped,
         finalized,
+        refinalized: repair.refinalized,
+        restored_blocks,
         // 収束時は finalized == 到達可能 eval セル数。slice 入口は states から厳密値で上書きする。
         reachable: finalized,
         peak_resident_cols,
@@ -1767,6 +1860,119 @@ mod tests {
         }
         assert_eq!(mism, 0, "θ-mask sparse eval must stay bit-exact under band scan");
         assert!(s.freed_blocks > 0, "退避が起きるべき（多波・小バンド）");
+    }
+
+    /// 障害物（ペナルティ帯）のある地図を小さい値バンドで解いても Reference と bit-exact（value+policy）。
+    ///
+    /// ペナルティ帯では隣の状態の値がバンド幅より大きく離れるので、ウォーターマークで final 化した
+    /// あとに依存先の値が下がる。final 化を確定扱いにしていた旧実装は、この 2 枚で値がずれた
+    /// （実地図では津田沼とつくばで従来実装と一致しなかった）。常駐中の final 列を再評価して
+    /// 解き直せることの回帰ガード。
+    #[test]
+    fn obstacle_small_band_refinalizes_and_stays_exact() {
+        use crate::params::PROB_BASE;
+        use crate::solvers::test_support::{make_vi, run_reference_to_fixed_point, REACH};
+        let pocket = [
+            "...........#",
+            ".....#..#...",
+            "........#...",
+            "......#..#..",
+            ".....##.#...",
+            "##..#.....##",
+            "......##....",
+            ".........#..",
+        ];
+        let sparse = [
+            "................................",
+            "................................",
+            "........#.......................",
+            "................................",
+            "................................",
+            ".#..#................#..........",
+            "................................",
+            ".........#.......#..........#...",
+        ];
+        for (name, rows, band) in
+            [("pocket", &pocket[..], 30 * PROB_BASE), ("sparse", &sparse[..], PROB_BASE)]
+        {
+            let (w, h) = (rows[0].len() as i32, rows.len() as i32);
+            let occ: Vec<i8> = rows
+                .iter()
+                .flat_map(|r| r.bytes().map(|c| if c == b'#' { 100 } else { 0 }))
+                .collect();
+            let mut a = make_vi(w, h, occ.clone());
+            run_reference_to_fixed_point(&mut a);
+            for nthreads in [1usize, 4] {
+                let mut b = make_vi(w, h, occ.clone());
+                let mut sink = RamSink::new(b.states.len());
+                let s = solve_compact_into_nthreads(&mut b, 2_000_000, Some(band), &mut sink, nthreads);
+                assert!(s.converged, "must converge ({name}, nthreads={nthreads})");
+                if nthreads == 1 {
+                    assert!(s.refinalized > 0, "final 化の取り消しを踏むはず ({name})");
+                }
+                for i in 0..a.states.len() {
+                    if a.states[i].total_cost < REACH {
+                        assert_eq!(
+                            a.states[i].total_cost, b.states[i].total_cost,
+                            "value mismatch @ state {i} ({name}, nthreads={nthreads})"
+                        );
+                        assert_eq!(
+                            a.states[i].optimal_action, b.states[i].optimal_action,
+                            "policy mismatch @ state {i} ({name}, nthreads={nthreads})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 退避済みブロックを sink の確定値から復元できる（final 列の再評価が退避済みの近傍を読む経路）。
+    /// 復元した cp が Reference の値 + ペナルティと全セルで一致し、全 final・非退避に戻ることを確かめる。
+    #[test]
+    fn evicted_block_restores_from_sink() {
+        use crate::solvers::test_support::{make_vi, run_reference_to_fixed_point, REACH};
+        let (w, h) = (12, 24);
+        let mut occ = vec![0i8; (w * h) as usize];
+        for (x, y) in [(7, 3), (3, 9), (8, 14), (4, 20)] {
+            occ[(y * w + x) as usize] = 100;
+        }
+        let mut a = make_vi(w, h, occ.clone());
+        run_reference_to_fixed_point(&mut a);
+        let mut solved = make_vi(w, h, occ.clone());
+        let mut sink = RamSink::new(solved.states.len());
+        let s = solve_compact_into_nthreads(&mut solved, 200_000, None, &mut sink, 1);
+        assert!(s.converged, "must converge");
+
+        let fresh = make_vi(w, h, occ);
+        let g = Geom::build(&fresh);
+        let src = SliceSource::new(&fresh.states, g.nx, g.nt);
+        let mut store = BlockStore::new(&g, &src);
+        for b in 0..store.nblocks() {
+            // 退避された状態を作る（退避は全 eval_ok セルが final のブロックにしか起きない）。
+            store.evicted[b] = true;
+            store.n_final[b] = store.n_eval[b];
+            store.ensure_block(b, &src, &sink);
+            assert!(!store.evicted[b], "復元後は退避済みでない (block {b})");
+            assert!(store.block_full(b), "復元後も全 final (block {b})");
+        }
+        assert_eq!(store.restored.len(), store.nblocks());
+        let mut checked = 0u64;
+        for st in &a.states {
+            let i = (g.pad_col(st.ix, st.iy) + st.it as i64) as usize;
+            if !st.free {
+                assert_eq!(store.get(i), BLOCKED_CP, "cp @ ({},{},{})", st.ix, st.iy, st.it);
+            } else if st.total_cost < REACH {
+                let pen = st.penalty.wrapping_add(st.local_penalty);
+                assert_eq!(
+                    store.get(i),
+                    st.total_cost.wrapping_add(pen),
+                    "cp @ ({},{},{})",
+                    st.ix, st.iy, st.it
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "到達可能セルが存在するはず");
     }
 
     /// 遅延確保＋退避が peak RAM（常駐ブロック）を band に抑え、かつ出力経由で bit-exact。
