@@ -243,6 +243,11 @@ fn main() -> Result<()> {
         node.create_subscription::<sensor_msgs::msg::LaserScan, _>(
             params.scan_topic.as_str().best_effort().keep_last(5),
             move |msg: sensor_msgs::msg::LaserScan| {
+                let freshness = (msg.angle_increment.is_finite() && msg.angle_increment != 0.0
+                    && msg.angle_min.is_finite()
+                    && msg.ranges.iter().any(|r| *r >= msg.range_min && *r <= msg.range_max))
+                    .then(|| node::handles::ScanFreshness::from_msg(&msg, &h.est_clock))
+                    .flatten();
                 let scan = vi_scan_from(&msg);
                 let est = if h.latest_pose.requires_fresh_stamp() {
                     h.latest_pose.get()
@@ -256,13 +261,12 @@ fn main() -> Result<()> {
                     h.latest_pose.set(p);
                     p
                 };
-                let stamp = (msg.header.frame_id == "base_footprint"
-                    && msg.angle_increment.is_finite() && msg.angle_increment != 0.0
-                    && msg.angle_min.is_finite()
-                    && msg.ranges.iter().any(|r| *r >= msg.range_min && *r <= msg.range_max))
-                    .then(|| i64::from(msg.header.stamp.sec) * 1_000_000_000
-                        + i64::from(msg.header.stamp.nanosec));
-                lock(&h.scan_queue).push(ScanObservation { scan, pose: est, stamp });
+                lock(&h.scan_queue).push(ScanObservation {
+                    scan,
+                    pose: est,
+                    freshness,
+                    extension_frame: msg.header.frame_id == "base_footprint",
+                });
                 if let Some(p) = est {
                     h.publish_est(p);
                 }

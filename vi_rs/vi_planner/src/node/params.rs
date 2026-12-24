@@ -10,7 +10,7 @@
 //! `const` へ落とした — 探すなら [`super::boot`] / [`super::sweep`] /
 //! [`super::follow_loop`] / [`super::msg`] の中。
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
 use std::sync::Arc;
 
@@ -34,7 +34,11 @@ pub struct Params {
     pub scan_collision_radius: f64,
     pub scan_penalty: i64,
     pub goal_margin_radius: f64,
+    pub goal_plan_radius: f64,
     pub goal_margin_theta_deg: f64,
+    pub near_goal_action_radius_m: f64,
+    pub near_goal_action_max_speed_mps: f64,
+    pub near_goal_action_list: Vec<Action>,
     pub map_wait_sec: i64,
     pub costmap_topic: String,
     pub costmap_multiplier: f64,
@@ -188,6 +192,16 @@ pub fn read_params(node: &Node) -> Result<Params> {
         .get()
         .to_vec();
     let action_list = parse_actions(names, fws, rots, costs)?;
+    let near_names = p!("near_goal_action_names", Arc<[Arc<str>]>, Arc::<[Arc<str>]>::from([]));
+    let near_fws = p!("near_goal_action_forward_m", Arc<[f64]>, Arc::<[f64]>::from([]));
+    let near_rots = p!("near_goal_action_rotation_deg", Arc<[f64]>, Arc::<[f64]>::from([]));
+    let near_costs = p!(
+        "near_goal_action_costs_s",
+        Arc<[f64]>,
+        Arc::<[f64]>::from(vec![1.0; near_names.len()])
+    );
+    let near_goal_action_list =
+        parse_near_goal_actions(&near_names, &near_fws, &near_rots, &near_costs)?;
 
     let mut params = Params {
         solver: p!("solver", Arc<str>, "frontier2d_sparse".into()).to_string(),
@@ -199,7 +213,11 @@ pub fn read_params(node: &Node) -> Result<Params> {
         scan_collision_radius: p!("scan_collision_radius", f64, 0.2),
         scan_penalty: p!("scan_penalty", i64, 10_000),
         goal_margin_radius: p!("goal_margin_radius", f64, 0.3),
+        goal_plan_radius: p!("goal_plan_radius", f64, 0.0),
         goal_margin_theta_deg: p!("goal_margin_theta", f64, 15.0),
+        near_goal_action_radius_m: p!("near_goal_action_radius_m", f64, 0.0),
+        near_goal_action_max_speed_mps: p!("near_goal_action_max_speed_mps", f64, 0.4),
+        near_goal_action_list,
         map_wait_sec: p!("map_wait_sec", i64, 30),
         costmap_topic: p!("costmap_topic", Arc<str>, "".into()).to_string(),
         costmap_multiplier: p!("costmap_multiplier", f64, 1.0),
@@ -430,6 +448,30 @@ fn parse_actions(
         .collect()
 }
 
+fn parse_near_goal_actions(
+    names: &[Arc<str>],
+    fws: &[f64],
+    rots: &[f64],
+    costs: &[f64],
+) -> Result<Vec<Action>> {
+    if names.is_empty() && fws.is_empty() && rots.is_empty() && costs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if names.len() > 12 {
+        return Err(anyhow!("near_goal_action_names must contain at most 12 actions"));
+    }
+    if fws.iter().chain(rots).any(|v| !v.is_finite()) {
+        return Err(anyhow!("near-goal action translations and rotations must be finite"));
+    }
+    parse_actions(
+        names.iter().map(ToString::to_string).collect(),
+        fws.to_vec(),
+        rots.to_vec(),
+        costs.to_vec(),
+    )
+    .context("invalid near_goal_action_* arrays")
+}
+
 /// パラメータの自己整合検査 (vi_node / vi_global_planner と同じ fail-fast)。
 ///
 /// 行動集合も θ 数も `ValueIterator` は実行時に受け取るので、値そのものは launch
@@ -524,6 +566,53 @@ pub fn validate(p: &Params) -> Result<U64Solver> {
     }
     let solver = U64Solver::from_name(&p.solver)
         .ok_or_else(|| anyhow!("unknown solver: {} (see U64Solver::from_name)", p.solver))?;
+    let near_radius = p.near_goal_action_radius_m;
+    let near_speed = p.near_goal_action_max_speed_mps;
+    let explicit_near = !p.near_goal_action_list.is_empty();
+    if p.goal_plan_radius != 0.0
+        && !(p.goal_plan_radius.is_finite()
+            && p.goal_plan_radius > p.goal_margin_radius
+            && p.goal_plan_radius < near_radius
+            && p.standalone
+            && explicit_near
+            && p.scan_collision_radius.is_finite()
+            && p.scan_collision_radius > 0.0)
+    {
+        return Err(anyhow!(
+            "goal_plan_radius must lie between goal_margin_radius and near_goal_action_radius_m \
+             and requires standalone, explicit near-goal actions and a positive scan_collision_radius"
+        ));
+    }
+    if !near_radius.is_finite() || near_radius < 0.0 {
+        return Err(anyhow!("near_goal_action_radius_m must be finite and nonnegative"));
+    }
+    if explicit_near && near_radius == 0.0 {
+        return Err(anyhow!("near_goal_action_* arrays require a positive near_goal_action_radius_m"));
+    }
+    if near_radius > 0.0 {
+        if !(near_radius > p.goal_margin_radius && (near_radius * near_radius).is_finite()) {
+            return Err(anyhow!("near_goal_action_radius_m must exceed goal_margin_radius"));
+        }
+        if !solver.caps().out_of_core || p.follow_controller != "greedy" || p.qmdp {
+            return Err(anyhow!("near-goal actions require the compact solver and greedy without QMDP"));
+        }
+        if explicit_near {
+            if !p.near_goal_action_list.iter().any(|a| a.delta_fw != 0.0) {
+                return Err(anyhow!("near-goal actions need at least one translation"));
+            }
+        } else {
+            if !near_speed.is_finite() || near_speed <= 0.0 {
+                return Err(anyhow!("near_goal_action_max_speed_mps must be finite and positive"));
+            }
+            if !p.action_list.iter().any(|a| {
+                let speed = a.delta_fw.abs();
+                speed > 0.0 && speed <= near_speed
+            }) || !p.action_list.iter().any(|a| a.delta_fw.abs() > near_speed)
+            {
+                return Err(anyhow!("near-goal actions need at least one allowed translation and one excluded action"));
+            }
+        }
+    }
     if p.map_extension_radius > 0.0 {
         if !matches!(solver, U64Solver::Frontier2DSparseCompact { .. }) {
             return Err(anyhow!("map_extension_radius requires frontier2d_sparse_compact"));
@@ -621,5 +710,21 @@ mod tests {
             assert!(error.to_string().contains("action_costs_s[0]"));
             assert!(error.to_string().contains("finite, positive"));
         }
+    }
+
+    #[test]
+    fn accepts_twelve_near_actions_but_rejects_thirteen() {
+        let names = vec!["approach".into(); 13];
+        let forward = [0.9; 13];
+        let rotation = [0.0; 13];
+        let costs = [0.7; 13];
+        let accepted =
+            parse_near_goal_actions(&names[..12], &forward[..12], &rotation[..12], &costs[..12])
+                .expect("twelve actions");
+        assert_eq!(accepted.len(), 12);
+        assert_eq!(accepted[11].delta_fw, 0.9);
+        let error = parse_near_goal_actions(&names, &forward, &rotation, &costs)
+            .expect_err("thirteen actions");
+        assert!(error.to_string().contains("at most 12"));
     }
 }

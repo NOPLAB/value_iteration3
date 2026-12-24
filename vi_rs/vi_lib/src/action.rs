@@ -32,6 +32,25 @@ pub struct Action {
     /// Traversal cost in fixed-point seconds (`PROB_BASE` units per second).
     pub cost: u64,
     pub state_transitions: Vec<Vec<StateTransition>>,
+    pub(crate) goal_region: GoalActionRegion,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GoalActionRegion {
+    Everywhere,
+    Inside(f64),
+    Outside(f64),
+}
+
+impl GoalActionRegion {
+    #[inline]
+    pub(crate) fn contains(self, distance_squared: f64) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::Inside(radius_squared) => distance_squared <= radius_squared,
+            Self::Outside(radius_squared) => distance_squared > radius_squared,
+        }
+    }
 }
 
 impl Action {
@@ -44,7 +63,24 @@ impl Action {
             id,
             cost: PROB_BASE,
             state_transitions: Vec::new(),
+            goal_region: GoalActionRegion::Everywhere,
         }
+    }
+
+    /// Allow this action only outside `radius_m` from the goal, measured at cell centers.
+    pub fn with_goal_exclusion(mut self, radius_m: f64) -> Self {
+        self.goal_region = GoalActionRegion::Outside(radius_m * radius_m);
+        self
+    }
+
+    /// Allow this action only within `radius_m` of the goal, measured at cell centers.
+    pub fn with_goal_inclusion(mut self, radius_m: f64) -> Self {
+        self.goal_region = GoalActionRegion::Inside(radius_m * radius_m);
+        self
+    }
+
+    pub fn available_at(&self, goal_distance_squared: f64) -> bool {
+        self.goal_region.contains(goal_distance_squared)
     }
 
     /// Set a cost in seconds, rounded down to `1 / PROB_BASE` seconds.
@@ -79,9 +115,43 @@ impl Action {
     }
 }
 
+/// Squared distance from a planning cell's center to the goal, in m².
+#[derive(Clone, Copy)]
+pub struct GoalCellDistance {
+    origin_from_goal: (f64, f64),
+    resolution: f64,
+}
+
+impl GoalCellDistance {
+    pub fn new(origin: (f64, f64), goal: (f64, f64), resolution: f64) -> Self {
+        Self {
+            origin_from_goal: (origin.0 - goal.0, origin.1 - goal.1),
+            resolution,
+        }
+    }
+
+    pub fn squared_at(self, ix: i32, iy: i32) -> f64 {
+        let dx = (f64::from(ix) + 0.5) * self.resolution + self.origin_from_goal.0;
+        let dy = (f64::from(iy) + 0.5) * self.resolution + self.origin_from_goal.1;
+        dx * dx + dy * dy
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_meter_boundary_belongs_to_the_near_set_only() {
+        let normal = Action::new("normal", 0.8, 0.0, 0).with_goal_exclusion(5.0);
+        let near = Action::new("near", 0.9, 0.0, 1).with_goal_inclusion(5.0);
+        for (distance_squared, expected) in [(24.99, (false, true)), (25.0, (false, true)), (25.01, (true, false))] {
+            assert_eq!(
+                (normal.available_at(distance_squared), near.available_at(distance_squared)),
+                expected,
+            );
+        }
+    }
 
     #[test]
     fn new_sets_fields() {

@@ -20,7 +20,7 @@ use anyhow::Result;
 use vi_lib::bridge::PoseView;
 use vi_lib::planner::PathPose;
 
-use vi_planner::core::{lock, PlanError, PlanStats, Prefetcher};
+use vi_planner::core::{lock, PlanEndpoint, PlanError, PlanStats, Prefetcher};
 
 use rclrs::*;
 
@@ -130,6 +130,7 @@ pub fn plan_server(
                 let accepted = requested_goal.accept();
                 let goal_msg = accepted.goal();
                 let goal = pose_view_from(&goal_msg.goal.pose);
+                let requested_orientation = goal_msg.goal.pose.orientation.clone();
                 let start = if goal_msg.use_start {
                     Some(pose_view_from(&goal_msg.start.pose))
                 } else {
@@ -162,6 +163,7 @@ pub fn plan_server(
                     let result = core.plan_with_recovery_scan(
                         start,
                         goal,
+                        PlanEndpoint::RequestedPose,
                         &my_cancel,
                         &mut |vi| {
                             let Some(v) = h_t.viz.as_ref() else { return };
@@ -206,6 +208,11 @@ pub fn plan_server(
                         let mut result =
                             nav2_msgs::action::ComputePathToPose_Result::default();
                         result.path = poses_to_path(&poses, &frame_id, stamp);
+                        if let Some(last) = result.path.poses.last_mut() {
+                            // A yaw-to-quaternion round trip can cross an integer
+                            // bin at the goal and miss the plan's cache key.
+                            last.pose.orientation = requested_orientation;
+                        }
                         result.planning_time.sec = dt.as_secs() as i32;
                         result.planning_time.nanosec = dt.subsec_nanos();
                         executing.succeeded_with(result)
