@@ -53,7 +53,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use vi_lib::solvers::frontier2d_sparse::{solve_ablation, AblationMode};
 
 use vi_bench::params::{canonical_actions, MAX_ACTION_FW_M, N_THETA};
 use vi_bench::pgm::{self, Occupancy, PgmMap};
@@ -91,6 +92,18 @@ struct Args {
     /// pooled block (conservative).
     #[arg(long, default_value_t = 1)]
     scale: usize,
+
+    /// Ablate only the sparse solver's candidate set (requires --solver frontier2d_sparse).
+    #[arg(long, value_enum)]
+    ablation: Option<AblationChoice>,
+
+    /// Hash the converged flat u64-LE value field (outside the solve timer).
+    #[arg(long, requires = "ablation")]
+    ablation_hash: bool,
+
+    /// Dump the converged flat u64-LE value field (outside the solve timer).
+    #[arg(long, requires = "ablation")]
+    ablation_raw: Option<PathBuf>,
 
     /// Goal X in world metres. Defaults to the physical centre of the map.
     #[arg(long)]
@@ -241,6 +254,34 @@ fn snap_to_free(occ: &[i8], w: i32, h: i32, gx: i32, gy: i32, max_r: i32) -> Opt
     None
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum AblationChoice {
+    Full,
+    Cells,
+    Theta,
+}
+
+impl From<AblationChoice> for AblationMode {
+    fn from(value: AblationChoice) -> Self {
+        match value {
+            AblationChoice::Full => Self::Full,
+            AblationChoice::Cells => Self::Cells,
+            AblationChoice::Theta => Self::Theta,
+        }
+    }
+}
+
+fn stream_raw_values(vi: &ValueIterator, mut out: impl std::io::Write) -> std::io::Result<()> {
+    let mut bytes = [0u8; 64 * 1024];
+    for states in vi.states.chunks(bytes.len() / 8) {
+        for (dst, state) in bytes.chunks_exact_mut(8).zip(states) {
+            dst.copy_from_slice(&state.total_cost.to_le_bytes());
+        }
+        out.write_all(&bytes[..states.len() * 8])?;
+    }
+    out.flush()
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
 
@@ -257,6 +298,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.ablation.is_some() && (solver != U64Solver::Frontier2DSparse || args.init_value.is_some()) {
+        eprintln!("error: --ablation requires --solver frontier2d_sparse and a cold start");
+        return ExitCode::from(2);
+    }
     let map_path = args.map.clone().unwrap_or_else(default_map_path);
     eprintln!("loading map: {}", map_path.display());
     let map = match pgm::load(&map_path) {
@@ -269,7 +314,11 @@ fn main() -> ExitCode {
 
     let (obs_f, free_f, unk_f) = occupancy_fractions(&map);
     let full_res = map.meta.resolution;
-    let res = full_res * args.scale as f64;
+    let mut res = full_res * args.scale as f64;
+    if args.ablation.is_some() {
+        // Match the poster controls' ROS1 OccupancyGrid float32 wire resolution.
+        res = res as f32 as f64;
+    }
     let unknown_as_obstacle = args.unknown == UnknownMode::Obstacle;
 
     // --- Downsampled occupancy grid ---
@@ -298,8 +347,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let goal_wx = map.meta.origin_x + (gx as f64 + 0.5) * res;
-    let goal_wy = map.meta.origin_y + (gy as f64 + 0.5) * res;
+    let (goal_wx, goal_wy) = if args.ablation.is_some() {
+        if (gx, gy) != (req_gx, req_gy) {
+            eprintln!("error: the ablation goal must already be on a free cell");
+            return ExitCode::from(2);
+        }
+        // Preserve the original world pose instead of snapping to the cell center.
+        (goal_x, goal_y)
+    } else {
+        (map.meta.origin_x + (gx as f64 + 0.5) * res,
+         map.meta.origin_y + (gy as f64 + 0.5) * res)
+    };
     let goal_t = args.goal_theta_deg as i32;
 
     // --- Occupancy grid message (built once; reused across solver rebuilds) ---
@@ -336,7 +394,11 @@ fn main() -> ExitCode {
     // compact-only モードは states（O(total)）を一切確保しない（mapped 経路）。prebuilt はスキップし、
     // goal_cells は MapSource から数える（O(nx·ny)）。
     let compact_only = matches!(solver, U64Solver::Frontier2DSparseCompact { .. });
+    let t_build = Instant::now();
     let mut prebuilt: Option<ValueIterator> = if compact_only { None } else { Some(build()) };
+    if args.ablation.is_some() {
+        eprintln!("ABLATION build_s={:.9}", t_build.elapsed().as_secs_f64());
+    }
     let goal_cells = if let Some(p) = prebuilt.as_ref() {
         p.states.iter().filter(|s| s.total_cost < REACH).count()
     } else {
@@ -530,7 +592,13 @@ fn main() -> ExitCode {
                     }
                     eprintln!("warm start: {seeded} states seeded from {}", path.display());
                 }
-                let st = solve(&mut vi, solver, budget);
+                let st = if let Some(mode) = args.ablation {
+                    let (o, a) = solve_ablation(&mut vi, budget, mode.into());
+                    eprintln!("ABLATION sweep_s={:.9} evaluations={}", a.sweep_time.as_secs_f64(), a.evaluations);
+                    U64SolveStats { iters: o.iters, updates: o.updates, converged: o.converged }
+                } else {
+                    solve(&mut vi, solver, budget)
+                };
                 solved_vi = Some(vi);
                 st
             }
@@ -551,6 +619,24 @@ fn main() -> ExitCode {
             row.total_ms,
             if row.converged { "Y" } else { "N" },
         );
+        if row.converged && (args.ablation_hash || args.ablation_raw.is_some()) {
+            let vi = solved_vi.as_ref().expect("ablation always has dense states");
+            if args.ablation_hash {
+                use std::process::{Command, Stdio};
+                let mut child = Command::new("sha256sum")
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("start sha256sum");
+                stream_raw_values(vi, child.stdin.take().unwrap()).expect("hash raw values");
+                let output = child.wait_with_output().expect("finish sha256sum");
+                assert!(output.status.success(), "sha256sum failed");
+                let line = String::from_utf8(output.stdout).expect("SHA-256 output");
+                eprintln!("ABLATION sha256={}", line.split_whitespace().next().unwrap());
+            }
+            if let Some(path) = &args.ablation_raw {
+                let file = std::fs::OpenOptions::new().write(true).create_new(true)
+                    .open(path).expect("create raw ablation output");
+                stream_raw_values(vi, file).expect("write raw ablation values");
+            }
+        }
         // 結果値の参照: 非 compact は vi.states、compact(mapped) は sink（orig 索引は同一順序）。
         let value_at = |ix: i32, iy: i32, it: i32| -> u64 {
             // usize 演算（i32 だと iy*THETA*ow が巨大マップで i32 オーバーフロー）。

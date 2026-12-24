@@ -157,6 +157,42 @@ pub fn frontier2d_sparse_solve_observed(
     max_iter: u32,
     obs: &mut dyn SolveObserver,
 ) -> SolveOutcome {
+    solve_engine::<true, true, false>(vi, max_iter, obs).0
+}
+
+/// Experimental candidate sets, all using the sparse solver's fused update and workers.
+#[derive(Clone, Copy, Debug)]
+pub enum AblationMode {
+    Full,
+    Cells,
+    Theta,
+}
+
+pub struct AblationStats {
+    /// Number of computed Bellman minima, excluding fixed/blocked states and final policy work.
+    pub evaluations: u64,
+    /// From worker startup through the final round's no-change check (before final policy).
+    pub sweep_time: Duration,
+}
+
+pub fn solve_ablation(
+    vi: &mut ValueIterator,
+    max_iter: u32,
+    mode: AblationMode,
+) -> (SolveOutcome, AblationStats) {
+    let obs = &mut super::NullObserver;
+    match mode {
+        AblationMode::Full => solve_engine::<false, false, true>(vi, max_iter, obs),
+        AblationMode::Cells => solve_engine::<true, false, true>(vi, max_iter, obs),
+        AblationMode::Theta => solve_engine::<true, true, true>(vi, max_iter, obs),
+    }
+}
+
+fn solve_engine<const FRONTIER: bool, const THETA_MASK: bool, const INSTRUMENT: bool>(
+    vi: &mut ValueIterator,
+    max_iter: u32,
+    obs: &mut dyn SolveObserver,
+) -> (SolveOutcome, AblationStats) {
     let g = Geom::build(vi);
     let (nx, ny, nt) = (g.nx, g.ny, g.nt);
     assert!(nt <= 64, "θマスクは u64 前提 (nt={nt})");
@@ -174,7 +210,7 @@ pub fn frontier2d_sparse_solve_observed(
     // 種付け (seed_frontier_2d) 直後に解放する (フラグだけここで読む)。
     // 解放すると末尾の write_back / policy も境界プローブの具現化も不能になるので、
     // どちらもスキップする (動画は snapshot 出力で完結し、収束値は cp/pen 側に保持される)。
-    let drop_states = std::env::var("VI_SNAP_DROP_STATES")
+    let drop_states = !INSTRUMENT && std::env::var("VI_SNAP_DROP_STATES")
         .map(|v| v == "1")
         .unwrap_or(false);
 
@@ -187,13 +223,16 @@ pub fn frontier2d_sparse_solve_observed(
 
     // 変化 θ マスクの 2D 配列 (gather 窓がはみ出さないよう (mx,my) パディング、ゼロ=変化なし)。
     let mw = (nx + 2 * mx) as usize;
-    let mask_arr: Vec<AtomicU64> = (0..mw * (ny + 2 * my) as usize)
+    let mask_len = if THETA_MASK { mw * (ny + 2 * my) as usize } else { 0 };
+    let mask_arr: Vec<AtomicU64> = (0..mask_len)
         .map(|_| AtomicU64::new(0))
         .collect();
     let midx = |ix: i32, iy: i32| -> usize { (ix + mx) as usize + (iy + my) as usize * mw };
 
-    let mut dilator = Frontier2D::new(nx as u32, ny as u32);
-    let mut cand_list = dilator.dilate(&seed_frontier_2d(vi), dx, dy);
+    let mut dilator = FRONTIER.then(|| Frontier2D::new(nx as u32, ny as u32));
+    let mut cand_list = dilator.as_mut().map_or_else(Vec::new, |d| {
+        d.dilate(&seed_frontier_2d(vi), dx, dy)
+    });
 
     // 低メモリ動画モードの states 解放はここ (種付け後)。seed_frontier_2d は vi.states を
     // 走査して初期フロンティア (goal セル) を作るので、その前に解放すると種が空になり
@@ -216,6 +255,7 @@ pub fn frontier2d_sparse_solve_observed(
     let cursor = AtomicUsize::new(0);
     // 境界プローブが読む「これまでの更新総数」。各スレッドが自ラウンド分を B1 前に足す。
     let updates_total = AtomicU64::new(0);
+    let evaluations_total = AtomicU64::new(0);
     let g_ref = &g;
     let mask_ref: &[AtomicU64] = &mask_arr;
     let interval = obs.interval().max(1) as u64;
@@ -223,18 +263,19 @@ pub fn frontier2d_sparse_solve_observed(
     // compute 相 1 ラウンド分 (θマスク gather + 疎評価)。changed[w] に (x, y, θマスク) を積み、
     // 自ラウンド更新数を返す。全キャプチャは共有参照なので全スレッドで共有できる。
     // SAFETY: バリアで相分離された compute 相からのみ呼ぶこと。
-    let compute_phase = |w: usize, first: bool| -> u64 {
+    let compute_phase = |w: usize, round: u32| -> u64 {
         // `Shared` 全体を再束縛してクロージャに「構造体まるごと」をキャプチャさせる
         // (Rust 2021 のフィールド分割キャプチャだと生ポインタ単体が捕まり Sync にならない)。
         #[allow(clippy::redundant_locals)]
         let shared = shared;
         // SAFETY (cand): リーダーの差し替えは B1〜B2 間のみ、ここは B2 後の compute 相。
         let cand = unsafe { &*shared.cand };
-        let n = cand.len();
+        let n = if FRONTIER { cand.len() } else { nx as usize * ny as usize };
         // SAFETY: ワーカー w は changed[w] だけを触る（他スレッドと排他）。
         let my_changed = unsafe { &mut *shared.changed.add(w) };
         my_changed.clear();
         let mut my_updates = 0u64;
+        let mut my_evaluations = 0u64;
 
         const BLOCK: usize = 16;
         loop {
@@ -243,11 +284,18 @@ pub fn frontier2d_sparse_solve_observed(
                 break;
             }
             let e = (s + BLOCK).min(n);
-            for &(ixu, iyu) in &cand[s..e] {
+            for j in s..e {
+                let (ixu, iyu) = if FRONTIER {
+                    cand[j]
+                } else {
+                    // Implicit row-major full frontier, reversed on odd rounds like dilate().
+                    let k = if round % 2 == 1 { n - 1 - j } else { j };
+                    ((k % nx as usize) as u32, (k / nx as usize) as u32)
+                };
                 let (ix, iy) = (ixu as i32, iyu as i32);
 
                 // ── θ マスク gather: 窓内の前ラウンド変化マスクを OR ──
-                let eval_mask = if first {
+                let eval_mask = if !THETA_MASK || round == 0 {
                     full_mask // 初回はマスク未育成 → 全 θ (保守的)
                 } else {
                     let mut acc = 0u64;
@@ -272,6 +320,9 @@ pub fn frontier2d_sparse_solve_observed(
                     let pad_idx = (pad_col + it as i64) as usize;
                     if !eval_ref[pad_idx] {
                         continue;
+                    }
+                    if INSTRUMENT {
+                        my_evaluations += 1;
                     }
                     let cp_self = cp_atomic[pad_idx].load(Ordering::Relaxed);
                     let pen_self = pen_ref[pad_idx];
@@ -302,13 +353,16 @@ pub fn frontier2d_sparse_solve_observed(
                             Ordering::Relaxed,
                         );
                         my_updates += 1;
-                        cmask |= 1u64 << it;
+                        cmask |= if THETA_MASK { 1u64 << it } else { 1 };
                     }
                 }
                 if cmask != 0 {
                     my_changed.push((ixu, iyu, cmask));
                 }
             }
+        }
+        if INSTRUMENT && my_evaluations != 0 {
+            evaluations_total.fetch_add(my_evaluations, Ordering::Relaxed);
         }
         my_updates
     };
@@ -318,7 +372,7 @@ pub fn frontier2d_sparse_solve_observed(
     // 純スイープ時間)。巨大マップでは build_direct が支配的になり得るが、本家 ROS1 の
     // snapshotWorker もセットアップを除外して計測する (README「vi_rs と同条件」) ので合わせる。
     let t_solve0 = Instant::now();
-    let out: SolveOutcome = std::thread::scope(|scope| {
+    let (out, sweep_time) = std::thread::scope(|scope| {
         // ワーカー (w=1..nthreads)。compute とバリアだけを回す。
         for w in 1..nthreads {
             let barrier = &barrier;
@@ -327,7 +381,7 @@ pub fn frontier2d_sparse_solve_observed(
             scope.spawn(move || {
                 let mut round = 0u32;
                 loop {
-                    let ups = compute_phase(w, round == 0);
+                    let ups = compute_phase(w, round);
                     if ups > 0 {
                         updates_total.fetch_add(ups, Ordering::Relaxed);
                     }
@@ -347,10 +401,11 @@ pub fn frontier2d_sparse_solve_observed(
         // 前ラウンドに mask_arr へ書いたセル (ゼロ化用)。
         let mut prev_cells: Vec<(u32, u32)> = Vec::new();
         // 可視化スナップショット (env 未設定なら None)。
-        let mut snap = Snapshotter::from_env(t_solve0);
+        let mut snap = if INSTRUMENT { None } else { Snapshotter::from_env(t_solve0) };
         let mut outcome: Option<SolveOutcome> = None;
+        let mut sweep_time = Duration::ZERO;
         loop {
-            let ups = compute_phase(0, iter_count == 0);
+            let ups = compute_phase(0, iter_count);
             if ups > 0 {
                 updates_total.fetch_add(ups, Ordering::Relaxed);
             }
@@ -359,21 +414,28 @@ pub fn frontier2d_sparse_solve_observed(
             // ── リーダー直列: マスク配列更新 + 次フロンティア / 境界 / 終了判定 ──
             iter_count += 1;
             // 前ラウンド分のマスクをゼロ化 (今ラウンドの compute はもう読み終えた)。
-            for &(x, y) in &prev_cells {
-                mask_ref[midx(x as i32, y as i32)].store(0, Ordering::Relaxed);
+            if THETA_MASK {
+                for &(x, y) in &prev_cells {
+                    mask_ref[midx(x as i32, y as i32)].store(0, Ordering::Relaxed);
+                }
             }
             prev_cells.clear();
 
+            let mut any = false;
             for i in 0..nthreads {
                 // SAFETY: B1 後、各 changed[i] への書きは完了し可視。
                 let cl = unsafe { &*shared.changed.add(i) };
-                for &(x, y, cm) in cl {
-                    // セルの書き手は 1 スレッド = リストにも一意に現れる → store で足りる。
-                    mask_ref[midx(x as i32, y as i32)].store(cm, Ordering::Relaxed);
-                    prev_cells.push((x, y));
+                any |= !cl.is_empty();
+                if FRONTIER {
+                    for &(x, y, cm) in cl {
+                        if THETA_MASK {
+                            // Each changed cell has exactly one writer.
+                            mask_ref[midx(x as i32, y as i32)].store(cm, Ordering::Relaxed);
+                        }
+                        prev_cells.push((x, y));
+                    }
                 }
             }
-            let any = !prev_cells.is_empty();
             let updates_now = updates_total.load(Ordering::Relaxed);
             let mut flow = SolveFlow::Continue;
             // 全ワーカーは B2 で待機中 (cp への書き込みは静止) — 具現化はここで安全。
@@ -394,14 +456,16 @@ pub fn frontier2d_sparse_solve_observed(
                 flow = obs.boundary(&mut probe);
             }
             if any && iter_count < max_iter && flow == SolveFlow::Continue {
-                let mut next = dilator.dilate(&prev_cells, dx, dy);
-                // 対称 G-S 風: 走査方向をラウンドごとに反転。
-                if iter_count % 2 == 1 {
-                    next.reverse();
-                }
-                // SAFETY: 他ワーカーは B1〜B2 間 cand を読まない。
-                unsafe {
-                    *shared.cand = next;
+                if let Some(dilator) = dilator.as_mut() {
+                    let mut next = dilator.dilate(&prev_cells, dx, dy);
+                    // 対称 G-S 風: 走査方向をラウンドごとに反転。
+                    if iter_count % 2 == 1 {
+                        next.reverse();
+                    }
+                    // SAFETY: 他ワーカーは B1〜B2 間 cand を読まない。
+                    unsafe {
+                        *shared.cand = next;
+                    }
                 }
                 cursor.store(0, Ordering::Relaxed);
             } else {
@@ -412,6 +476,9 @@ pub fn frontier2d_sparse_solve_observed(
                         SolveOutcome::running(iter_count, updates_now, !any)
                     }
                 });
+                if INSTRUMENT {
+                    sweep_time = t_solve0.elapsed();
+                }
                 done.store(true, Ordering::Relaxed);
             }
             if let Some(s) = snap.as_mut() {
@@ -426,12 +493,16 @@ pub fn frontier2d_sparse_solve_observed(
                 break;
             }
         }
-        outcome.expect("engine loop sets outcome before exiting")
+        (outcome.expect("engine loop sets outcome before exiting"), sweep_time)
     });
 
+    let stats = AblationStats {
+        evaluations: evaluations_total.load(Ordering::Relaxed),
+        sweep_time,
+    };
     if out.cancelled {
         // 中断: 場は保証しない契約なので書き戻しをスキップして即戻る。
-        return out;
+        return (out, stats);
     }
     // 方策は cp から最終 argmin (fused と共有)、書き戻しは行バンド並列。
     // 低メモリモードでは states を解放済みなので、書き戻し / policy 算出をスキップする
@@ -441,5 +512,40 @@ pub fn frontier2d_sparse_solve_observed(
         write_back_fused(vi, &g, &f, &opt);
     }
 
-    out
+    (out, stats)
+}
+
+#[cfg(test)]
+mod ablation_tests {
+    use super::*;
+    use crate::solvers::test_support::{make_vi, standard_maps};
+
+    #[test]
+    fn ablation_modes_agree_at_all_states() {
+        for (name, w, h, occ) in standard_maps() {
+            let mut expected = make_vi(w, h, occ.clone());
+            assert!(frontier2d_sparse_solve_observed(&mut expected, 2000, &mut super::super::NullObserver).converged);
+            for mode in [AblationMode::Full, AblationMode::Cells, AblationMode::Theta] {
+                let mut actual = make_vi(w, h, occ.clone());
+                let (result, counts) = solve_ablation(&mut actual, 2000, mode);
+                assert!(result.converged, "{name}, {mode:?}");
+                assert!(counts.evaluations >= result.updates && result.updates > 0);
+                assert!(actual.states.iter().map(|s| s.total_cost)
+                    .eq(expected.states.iter().map(|s| s.total_cost)), "{name}, {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_mode_evaluates_every_eligible_state_in_the_first_round() {
+        let (w, h, occ) = (24, 24, vec![0; 24 * 24]);
+        let mut vi = make_vi(w, h, occ.clone());
+        let geom = Geom::build(&vi);
+        let eligible = Fused::build_direct(&vi, &geom).eval_ok.iter().filter(|&&x| x).count() as u64;
+        let mut frontier = make_vi(w, h, occ);
+        let (_, counts) = solve_ablation(&mut vi, 1, AblationMode::Full);
+        let (_, frontier_counts) = solve_ablation(&mut frontier, 1, AblationMode::Cells);
+        assert!(frontier_counts.evaluations < eligible);
+        assert_eq!(counts.evaluations, eligible);
+    }
 }
