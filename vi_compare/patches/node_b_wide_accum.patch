@@ -1,0 +1,26 @@
+diff --git a/src/ValueIterator.cpp b/src/ValueIterator.cpp
+--- a/src/ValueIterator.cpp
++++ b/src/ValueIterator.cpp
+@@ -2,2 +2,3 @@
+ #include <thread>
++#include <algorithm>
+ #include <grid_map_ros/grid_map_ros.hpp>
+@@ -215,3 +216,3 @@
+ {
+-	uint64_t cost = 0;
++	unsigned __int128 cost = 0;
+ 	for(auto &tran : a._state_transitions[s.it_]){
+@@ -231,6 +232,9 @@
+ 
+-		cost += ( after_s.total_cost_ + after_s.penalty_ + after_s.local_penalty_ ) * tran._prob;
+-	}
+-
+-	return cost >> prob_base_bit_;
++		cost += (static_cast<unsigned __int128>(after_s.total_cost_)
++			+ after_s.penalty_ + after_s.local_penalty_) * tran._prob;
++	}
++
++	// Keep the existing valueIteration cap, before narrowing the action cost.
++	return static_cast<uint64_t>(std::min(cost >> prob_base_bit_,
++		static_cast<unsigned __int128>(max_cost_)));
+ }
